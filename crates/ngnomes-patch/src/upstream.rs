@@ -555,20 +555,11 @@ fn moved_job(job: &ClusterJob, diff: &str) -> (ClusterJob, Vec<bool>) {
         gone.push(lost);
         r.target = Arc::new(target);
         // An observed state's window is read on the tree with the fix in too.
-        r.observe = r.observe.as_ref().map(|p| p.moved(|file, line| moved_line(diff, file, line)));
+        r.observe = r.observe.as_ref().map(|p| p.moved(|file, line| moved_lines(diff, file, line)));
     }
     (moved_job, gone)
 }
 
-/// Where a line of `file` stands with `diff` in: the line it moved to, the
-/// first line written in its place, or `None` where the diff deleted it.
-pub(crate) fn moved_line(diff: &str, file: &str, line: u32) -> Option<u32> {
-    match moved(diff, file, line) {
-        Moved::To(n) => Some(n),
-        Moved::Replaced(v) => v.first().copied(),
-        Moved::Gone { .. } => None,
-    }
-}
 
 /// A target read on the tree with the fix in: its function's range and its
 /// landmark lines moved through the fix's hunks, and so are the lines that
@@ -623,7 +614,7 @@ pub(crate) fn moved_ties(t: &ngnomes_repro::tools::Target, diff: &str) -> ngnome
 
 /// Where a line of `file` stands with `diff` in: the line it moved to, the
 /// lines written in its place, or none where the diff deleted it.
-fn moved_lines(diff: &str, file: &str, line: u32) -> Vec<u32> {
+pub(crate) fn moved_lines(diff: &str, file: &str, line: u32) -> Vec<u32> {
     match moved(diff, file, line) {
         Moved::To(n) => vec![n],
         Moved::Replaced(v) => v,
@@ -961,22 +952,32 @@ mod tests {
     }
 
     /// An observed write's window is read on the tree with a fix in: its
-    /// lines moved by the hunks above them, a rewritten line read at the
-    /// first line written in its place, and a deleted one nowhere, which
-    /// leaves the window unreadable.
+    /// lines moved by the hunks above them, a rewritten line read at every
+    /// line written in its place, and a deleted one nowhere, which leaves
+    /// the window unreadable. A fix that puts the allocation's size on a
+    /// line of its own before the call leaves the block made at the second
+    /// line written, which is where the window reads it.
     #[test]
     fn a_windows_lines_are_followed_through_the_fix() {
         use ngnomes_core::domain::{BlockWindow, StatePrediction, WatchSide, WatchedObject};
         let diff = "--- a/src/pkt.c\n+++ b/src/pkt.c\n@@ -8,7 +8,8 @@ int pkt_parse(pkt_t *p)\n     if (!ok(n)) return -1;\n+    if (n > 64) return -1;\n     memcpy(p->buf, d, n);\n     p->len = n;\n     x = 1;\n-    y = n;\n+    y = n - 1;\n+    z = n;\n     w = 0;\n-    v = 0;\n";
-        assert_eq!(moved_line(diff, "src/pkt.c", 9), Some(10));
-        assert_eq!(moved_line(diff, "src/pkt.c", 12), Some(13));
-        assert_eq!(moved_line(diff, "src/pkt.c", 14), None);
-        let plan = |site: u32, line: u32| ngnomes_repro::observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "pkt_parse".into(), object: WatchedObject::Block { allocator: "pool_alloc".into(), size: vec!["n".into()], cursor: "used".into(), base: Some("arena".into()) }, side: WatchSide::After }, control_run: "c".into(), window: Some(BlockWindow { block: 1, site_file: "src/pkt.c".into(), site_line: site, file: "src/pkt.c".into(), line }), window_gone: None };
-        let moved_plan = plan(8, 9).moved(|file, line| moved_line(diff, file, line));
-        let w = moved_plan.window.unwrap();
-        assert_eq!((w.site_line, w.line, moved_plan.window_gone), (8, 10, None));
-        let gone = plan(8, 14).moved(|file, line| moved_line(diff, file, line));
+        assert_eq!(moved_lines(diff, "src/pkt.c", 9), vec![10]);
+        assert_eq!(moved_lines(diff, "src/pkt.c", 12), vec![13, 14]);
+        assert!(moved_lines(diff, "src/pkt.c", 14).is_empty());
+        let plan = |site: u32, line: u32| ngnomes_repro::observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "pkt_parse".into(), object: WatchedObject::Block { allocator: "pool_alloc".into(), size: vec!["n".into()], cursor: "used".into(), base: Some("arena".into()) }, side: WatchSide::After }, control_run: "c".into(), window: Some(BlockWindow { block: 1, site_file: "src/pkt.c".into(), site_line: site, file: "src/pkt.c".into(), line, ..Default::default() }), window_gone: None };
+        let moved_plan = plan(8, 9).moved(|file, line| moved_lines(diff, file, line));
+        let w = moved_plan.window.clone().unwrap();
+        assert_eq!((w.sites(), w.at(), moved_plan.window_gone), (vec![8], vec![10], None));
+        let rewritten = plan(12, 9).moved(|file, line| moved_lines(diff, file, line)).window.unwrap();
+        assert_eq!((rewritten.sites(), rewritten.at()), (vec![13, 14], vec![10]), "a rewritten site is every line written in its place");
+        let gone = plan(8, 14).moved(|file, line| moved_lines(diff, file, line));
         assert!(gone.window_gone.is_some_and(|w| w.contains("src/pkt.c:14")), "a deleted line leaves the window unreadable");
+        // The allocation's size put on a line of its own: the call is on the
+        // second line written in the allocation's place.
+        let sized = "--- a/src/x.c\n+++ b/src/x.c\n@@ -8,3 +8,4 @@ char *copy_name(const char *s, size_t len)\n {\n-    char *d = pool_alloc(len);\n+    size_t need = len + 1;\n+    char *d = pool_alloc(need);\n     memcpy(d, s, len);\n";
+        let window = |site: u32, line: u32| ngnomes_repro::observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "copy_name".into(), object: WatchedObject::Block { allocator: "pool_alloc".into(), size: vec!["n".into()], cursor: "used".into(), base: Some("arena".into()) }, side: WatchSide::After }, control_run: "c".into(), window: Some(BlockWindow { block: 1, site_file: "src/x.c".into(), site_line: site, file: "src/x.c".into(), line, ..Default::default() }), window_gone: None };
+        let w = window(9, 10).moved(|file, line| moved_lines(sized, file, line)).window.unwrap();
+        assert!(w.sites().contains(&10) && w.at() == vec![11], "{w:?}");
     }
 
     /// A target read on the tree with a fix in carries every line that

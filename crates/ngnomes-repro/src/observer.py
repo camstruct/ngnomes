@@ -42,33 +42,48 @@
 # outside it ends its entries. Which of the arena's bytes are handed out is
 # read from its cursor (`cursor`, with the arena's start `base` where the
 # cursor is an offset), as the watched function reads it at its entry:
-# every hand-out moves it, the allocator's, another way into the arena's, a
-# block grown in place, and a reset moves it back. While a thread is inside
-# the watched function the cursor is watched, and so are the first bytes of
-# the free space at it; a move is the followed call's in progress on that
-# thread, or another hand-out (`others`), or a reset (`resets`). A followed
-# block must lie where its call moved the cursor, else the record says the
-# cursor is not the arena's (`inconsistent`). Only bytes no object holds are
-# decided: the free space, and a block's own padding, which is watched (two
-# at a time). A write into the free space is decided at the cursor's next
-# move: covered by the followed call it is the write's, made first; covered
-# by another hand-out of the same function's activation it was that
-# function's to write (`append`), by another's it cannot be told (`other`).
-# One left a write into the free space waits until a followed block of the
-# same chunk has lain where its call moved the cursor, which shows the
-# cursor to be the arena's; without one it decides nothing (`unproven`).
-# The record lists each followed block with its size, the call's site, the
-# kind of its edge and until which allocation and why its edge could be
-# decided (`blocks`). For a replay, a breakpoint on the line where the
-# watched function stood at the write that held (`window`) says whether it
-# ran while that block's edge could not be decided. An allocator or release
+# every hand-out of bytes moves it, the allocator's, another way into the
+# arena's, a block grown in place, and a reset moves it back. While a
+# thread is inside the watched function the cursor is watched, and so are
+# the first bytes of the free space at it; a move is the followed call's in
+# progress on that thread, or another hand-out (`others`), or a reset
+# (`resets`), or another chunk (`chunks`): an offset cursor whose start
+# moved, or a pointer cursor gone back to a point it was not seen at in
+# its chunk. A followed block must lie where its call moved the cursor (a
+# request for no bytes may leave it where it was), else the record says
+# the cursor is not the arena's (`inconsistent`). Only bytes no object
+# holds are decided: the free space, and a block's own padding (the bytes
+# its call moved the cursor over past it, and those the next call skipped
+# before its own block), which is watched (two at a time). What is known of
+# a block's edge ends where the arena may have handed those bytes out
+# unseen: another chunk, a block grown in place, and the function's exit,
+# after which nothing watches the cursor until it runs again (`left`). A
+# write into the free space is decided at the cursor's next move: covered
+# by the followed call it is the write's, made first; covered by another
+# hand-out of the same function's activation it was that function's to
+# write (`append`), by another's it cannot be told (`other`). One left a
+# write into the free space waits until a followed block of the same chunk
+# has lain where its call moved the cursor, which shows the cursor to be
+# the arena's; without one it decides nothing (`unproven`); nor does one
+# whose move never came (`chunk`, `cut`). The record lists each followed
+# block with its size, the call's site, the kind of its edge and until
+# which allocation and why its edge could be decided (`blocks`): the first
+# MAX_BLOCKS, and every block a write that decides names. For a replay,
+# breakpoints on the lines where the watched function stood at the write
+# that held (`window`) say whether one ran, or stood in progress, while
+# that block's edge could not be decided, within the block's round: until
+# a run of the line with the edge watched was followed by the function's
+# next block from the same site, or by its leaving. An allocator or release
 # function inlined where its breakpoint stops has no return to follow, and
 # is noted (`lost`); in block mode its move of the cursor is another
 # hand-out. A hit that can decide nothing is counted apart (`aside`) and
 # does not end the run: one with no frame of the watched function on its
 # stack, or with a frame of the allocator or the release function before it
 # (their own stores: a header, a free list); one whose stack was not read to
-# where the function stands is `unread`, and decides nothing either way. In released mode
+# where the function stands (past the frames read, or to a frame the
+# debugger does not call the stack's outermost) is `unread`, and decides
+# nothing either way. The writer is the innermost frame a call made: code
+# inlined into it (a fortified string function) is its. In released mode
 # every allocation is followed while a released block is watched, so that
 # its watch is lifted when the allocator hands the block out again. The
 # record counts the block-mode allocations whose return the script set out
@@ -117,7 +132,7 @@ FATAL = {"SIGSEGV", "SIGABRT", "SIGBUS", "SIGFPE", "SIGILL", "SIGSYS"}
 # program unless it catches or ignores the signal; a SIGSTOP always does.
 JOB_STOPS = ("SIGTSTP", "SIGTTIN", "SIGTTOU")
 
-res = {"armed": 0, "arm": None, "hits": [], "errors": [], "end": None, "stops": 0, "truncated": False, "cut": False, "started": False, "at_hits": 0, "traps": 0, "held": 0, "allocs": 0, "releases": 0, "nulls": 0, "lost": 0, "unleft": 0, "plain": 0, "aside": 0, "unread": 0, "claimed": 0, "undecided": 0, "unproven": 0, "others": 0, "resets": 0, "chunks": 0, "cursor": None, "cursor_lost": 0, "inconsistent": None, "window": None, "blocks": [], "blocks_unrecorded": 0}
+res = {"armed": 0, "arm": None, "hits": [], "errors": [], "end": None, "stops": 0, "truncated": False, "cut": False, "started": False, "at_hits": 0, "traps": 0, "held": 0, "allocs": 0, "releases": 0, "nulls": 0, "lost": 0, "unleft": 0, "plain": 0, "aside": 0, "unread": 0, "claimed": 0, "undecided": 0, "unproven": 0, "others": 0, "resets": 0, "chunks": 0, "cursor": None, "cursor_lost": 0, "inconsistent": None, "window": None, "blocks": [], "blocks_unrecorded": 0, "open_dropped": 0}
 # The token is kept in the debugger alone.
 state = {"event": None, "exited": False, "token": None}
 watches = []
@@ -126,9 +141,13 @@ watches = []
 # it. Each entry is its own object, which the return that ends it removes.
 entries = {}
 # Block mode: the arena as its cursor says. The cursor's address, size and
-# kind (a pointer, or an offset from `base`), the first free byte last read,
-# the cursor's watchpoint, and the account whose edge stands at the cursor.
-arena = {"addr": None, "size": 0, "pointer": False, "base": 0, "free": None, "bp": None, "last": None, "proven": False}
+# kind (a pointer, or an offset from `base`), where the arena keeps its start
+# when that is a pointer (`base_at`, read again at each move of the cursor:
+# another start is another chunk), the first free byte last read, the
+# cursor's watchpoint, the account whose edge stands at the cursor, whether
+# the cursor was watched at the last stop (`on`), and the points a pointer
+# cursor was seen at in this chunk (`marks`): a move back to one is a reset.
+arena = {"addr": None, "size": 0, "pointer": False, "base": 0, "base_at": None, "base_size": 0, "free": None, "bp": None, "last": None, "proven": False, "on": False, "marks": set()}
 # The hand-outs below the cursor, in the order made: followed blocks, and
 # moves no followed call made.
 regions = []
@@ -137,22 +156,34 @@ regions = []
 # hand-out.
 pending = {}
 # Writes into the free space not yet decided: the cursor's next move says
-# whose they were.
+# whose they were. Each with who wrote and what it changed; a write the
+# same activation made again to the same bytes is counted on the first.
+# Past MAX_OPEN such writes between two moves the rest are counted
+# (`open_dropped`), not kept.
 open_hits = []
+MAX_OPEN = 512
 # Writes into the free space no move covered, waiting for a followed block
 # of the chunk to show that the cursor is the arena's.
 waiting = []
 # Each followed allocation's account, by its ordinal; the first MAX_BLOCKS
-# are listed in the record, and a replay's window block whatever its place.
+# are listed in the record, and a replay's window block and every block a
+# write that decides names, whatever their place (`listed`). The accounts
+# whose edge can still be decided (`live`).
 accounts = {}
+listed = set()
+live = {}
 MAX_BLOCKS = 2048
 # Debug registers for blocks' own padding, beside the cursor and the free
 # space.
 PADDING_SLOTS = 2
-# A replay's window: the breakpoint on the line where the watched function
-# stood at the write that held, and whether it has stopped there while the
-# block's edge could not be decided.
-window = {"bp": None, "failed": False}
+# A replay's window: the breakpoints on the lines where the watched function
+# stood at the write that held (every line a fix wrote in that line's
+# place); whether one ran with that block's edge watched (`ran`); whether
+# the block's round is over (`closed`: after such a run, the function took
+# another block from the window block's own site, the activation that took
+# it left, or the arena took it back); and whether one ran, or stood in
+# progress, while the edge could not be decided (`failed`).
+window = {"bps": [], "broken": False, "failed": False, "closed": False, "ran": False}
 # How deep a thread's stack is read for the watched function: deeper, the
 # function is taken to be on it while the thread has an entry.
 MAX_WALK = 32
@@ -195,10 +226,13 @@ def own_name(name):
 
 def frames(limit=MAX_FRAMES, whole=None, stored=False):
     """The stack, innermost first, at most `limit` frames. `whole`, a list,
-    is told whether the read reached the stack's outermost frame (not the
-    limit, nor a frame the debugger could not read on). `stored`: a
-    watchpoint's stop, which comes after the store: the newest frame's line
-    is the store's, read just before where it resumes."""
+    is told whether the read reached the stack's outermost frame, as the
+    debugger says of the last frame it read (`FRAME_UNWIND_OUTERMOST`): not
+    the limit, a frame it could not read on, or one where its unwinder
+    stopped without reaching it (from code without unwind information, whose
+    walk ends in frames of no meaning). `stored`: a watchpoint's stop, which
+    comes after the store: the newest frame's line is the store's, read just
+    before where it resumes."""
     out = []
     try:
         frame = gdb.newest_frame()
@@ -211,11 +245,12 @@ def frames(limit=MAX_FRAMES, whole=None, stored=False):
         try:
             sal = gdb.find_pc_line(frame.pc() - 1) if stored and not out and frame.pc() > 0 else frame.find_sal()
             out.append({"function": own_name(frame.name()), "file": sal.symtab.fullname() if sal.symtab else "", "line": int(sal.line or 0)})
-            frame = frame.older()
+            older = frame.older()
+            if older is None:
+                reached = frame.unwind_stop_reason() == getattr(gdb, "FRAME_UNWIND_OUTERMOST", None)
+                break
+            frame = older
         except gdb.error:
-            break
-        if frame is None:
-            reached = True
             break
     if whole is not None:
         whole.append(reached)
@@ -241,14 +276,16 @@ def call_site(frame):
 
 def writer():
     """Who is writing: the selected thread and its innermost frame with
-    source (the project's or the driver's code), by function and stack
-    pointer, which tell one activation from another."""
+    source that a call made, by function and stack pointer, which tell one
+    activation from another. Code the compiler inlined (a C library
+    header's fortified string function, a helper) is the activation of the
+    frame it was inlined into."""
     try:
         lwp = gdb.selected_thread().ptid[1]
         frame = gdb.newest_frame()
         while frame is not None:
             sal = frame.find_sal()
-            if sal.symtab is not None:
+            if sal.symtab is not None and kind(frame) != gdb.INLINE_FRAME:
                 return {"lwp": lwp, "function": own_name(frame.name()), "sp": int(frame.read_register("sp")), "site": {"function": own_name(frame.name()), "file": sal.symtab.fullname(), "line": int(sal.line or 0)}}
             frame = frame.older()
     except (gdb.error, RuntimeError):
@@ -303,17 +340,32 @@ def end_account(account, how):
     """A followed block's edge can no longer be decided: `covered` (the
     bytes at it were handed out), `slots` (its padding watch gave its
     register to a newer one), `reset` (the arena took it back), `chunk` (the
-    arena went on in another chunk). Its account says after how many
-    followed allocations, and how; its padding watch is dropped."""
+    arena went on in another chunk, which may be the same bytes handed out
+    again), `left` (no thread is inside the watched function any more, and
+    nothing watches what the arena does until one is again: `left_at` says
+    after how many entries). Its account says after how many followed
+    allocations, and how; its padding watch is dropped. Where it is a
+    replay's window block, the window's lines are stopped at from here on,
+    unless the block's round is over; and a thread that stands in one of
+    them now may still write there, unseen."""
     if account is None or account.get("until") is not None:
         return
     account["until"] = res["allocs"]
     account["ended"] = how
+    if how == "left":
+        account["left_at"] = res["at_hits"]
+    live.pop(account["call"], None)
     for watch in list(watches):
         if watch.get("kind") == "padding" and watch["arm"].get("call") == account["call"]:
             drop(watch)
     if arena["last"] is account:
         arena["last"] = None
+    if window_open() and SPEC["window"]["block"] == account["call"]:
+        if window["ran"] and how in ("left", "reset"):
+            window["closed"] = True
+        elif window_in_progress():
+            window_fail()
+    window_update()
 
 
 def end_watch(watch, how):
@@ -335,11 +387,14 @@ def watch_bytes(start, n, info, kind):
         while len(mine) >= PADDING_SLOTS:
             end_watch(mine.pop(0), "slots")
     try:
+        # Read first: bytes that cannot be read are not watched, and hold
+        # no debug register.
+        snap = read(start, n)
         bp = gdb.Breakpoint("*(unsigned char (*)[%d]) %d" % (n, start), gdb.BP_WATCHPOINT, gdb.WP_WRITE)
         if bp.type != gdb.BP_HARDWARE_WATCHPOINT:
             bp.delete()
             raise gdb.error("no hardware watchpoint is available here")
-        watch = {"bp": bp, "start": start, "n": n, "snap": read(start, n), "arm": info, "kind": kind}
+        watch = {"bp": bp, "start": start, "n": n, "snap": snap, "arm": info, "kind": kind}
         watches.append(watch)
         return watch
     except gdb.error as e:
@@ -365,13 +420,14 @@ def arm(info):
     while len(watches) >= SLOTS:
         end_watch(watches[0], "slots")
     try:
+        snap = read(start, n)
         # A released block is watched for reads as well as writes.
         access = gdb.WP_ACCESS if SPEC["mode"] == "released" else gdb.WP_WRITE
         bp = gdb.Breakpoint("*(unsigned char (*)[%d]) %d" % (n, start), gdb.BP_WATCHPOINT, access)
         if bp.type not in (gdb.BP_HARDWARE_WATCHPOINT, gdb.BP_ACCESS_WATCHPOINT):
             bp.delete()
             raise gdb.error("no hardware watchpoint is available here")
-        watches.append({"bp": bp, "start": start, "n": n, "snap": read(start, n), "arm": info})
+        watches.append({"bp": bp, "start": start, "n": n, "snap": snap, "arm": info})
         return True
     except gdb.error as e:
         note("could not watch %#x: %s" % (start, e))
@@ -593,8 +649,11 @@ def following_allocations():
     function, and in block mode the arena's cursor and the free space at it
     are watched then; the breakpoints are changed only while the program is
     stopped. Once no thread is inside the function, the writes it made into
-    the free space are decided, and a replay's window line is not stopped
-    at."""
+    the free space are decided, and a replay's window lines are not stopped
+    at. Nothing watches the cursor then, so what the arena does until the
+    function runs again (a reset, a hand-out over a block's padding, hidden
+    in what the cursor reads at the next entry) is not known: every block's
+    edge is decided as far as there (`left`)."""
     on = any(entries.values())
     if alloc_bp is not None and alloc_bp.enabled != on:
         alloc_bp.enabled = on
@@ -606,6 +665,11 @@ def following_allocations():
         close_open(None, None, None)
         for watch in [w for w in watches if w.get("kind") == "free"]:
             drop(watch)
+        if arena["on"]:
+            for account in list(live.values()):
+                end_account(account, "left")
+            del regions[:]
+    arena["on"] = on
     window_update()
 
 
@@ -627,6 +691,14 @@ def at_block():
     sync_cursor()
 
 
+def read_base():
+    """The arena's start: where the arena keeps it in a pointer, as that
+    reads now."""
+    if arena["base_at"] is None:
+        return arena["base"]
+    return int.from_bytes(read(arena["base_at"], arena["base_size"]), "little")
+
+
 def read_free():
     """The arena's first free byte, as its cursor says now."""
     raw = int.from_bytes(read(arena["addr"], arena["size"]), "little")
@@ -635,23 +707,29 @@ def read_free():
 
 def place_free_watch():
     """The first bytes of the free space at the cursor watched while the
-    watched function runs, and no other bytes as free space."""
-    start, n = span(arena["free"], "after")
+    watched function runs, and no other bytes as free space. None where the
+    cursor points nowhere yet (an arena its first allocation makes), nor for
+    a write before a block's start, which the free space, past every
+    hand-out, cannot hold."""
+    want = SPEC.get("side", "after") == "after" and bool(arena["free"]) and any(entries.values())
+    start, n = span(arena["free"], "after") if want else (None, 0)
     for watch in [w for w in watches if w.get("kind") == "free"]:
-        if watch["start"] == start and watch["n"] == n:
+        if want and watch["start"] == start and watch["n"] == n:
             return
         drop(watch)
-    if any(entries.values()):
+    if want:
         watch_bytes(start, n, {"address": arena["free"], "size": 0, "allocator": SPEC["allocator"], "free": True}, "free")
 
 
 def sync_cursor():
     """At an entry of the watched function, its frame selected: the cursor's
     address and the arena's start as they read there. Another address or
-    another start is another chunk of the arena. The cursor is then watched,
-    and the free space at it; a move made while nothing watched the cursor
-    (between entries of the function) is a hand-out no followed call made,
-    or a reset."""
+    another start is another chunk of the arena. A cursor that cannot be
+    read there (reached through a pointer still null) is no arena yet, and
+    is not followed. The cursor is then watched, and the free space at it; a
+    move made while nothing watched the cursor (between entries of the
+    function) is a hand-out no followed call made, or a reset, or another
+    chunk."""
     try:
         value = gdb.parse_and_eval(SPEC["cursor"])
         if value.is_optimized_out or value.address is None:
@@ -660,7 +738,7 @@ def sync_cursor():
         if t.code not in (gdb.TYPE_CODE_PTR, gdb.TYPE_CODE_INT) or t.sizeof not in (1, 2, 4, 8):
             raise gdb.error("`%s` is neither a pointer nor an integer" % SPEC["cursor"])
         pointer = t.code == gdb.TYPE_CODE_PTR
-        base = 0
+        base, base_at, base_size = 0, None, 0
         if not pointer:
             if not SPEC.get("base"):
                 raise gdb.error("`%s` is an offset, and the arena's start (`base`) is not named" % SPEC["cursor"])
@@ -670,10 +748,16 @@ def sync_cursor():
                 base = int(start.address)
             elif code == gdb.TYPE_CODE_PTR:
                 base = int(start.cast(gdb.lookup_type("unsigned long")))
+                if start.address is not None:
+                    # Where the arena keeps its start: read again at each
+                    # move of the cursor.
+                    base_at, base_size = int(start.address), start.type.sizeof
             else:
                 raise gdb.error("the arena's start `%s` is neither an array nor a pointer" % SPEC["base"])
         addr = int(value.address)
-        if (arena["addr"], arena["pointer"], arena["base"]) != (addr, pointer, base):
+        # The cursor must be readable where it is.
+        read(addr, t.sizeof)
+        if (arena["addr"], arena["pointer"], arena["base"], arena["base_at"]) != (addr, pointer, base, base_at):
             if arena["addr"] is not None:
                 new_chunk()
             if arena["bp"] is not None:
@@ -686,65 +770,126 @@ def sync_cursor():
             if bp.type != gdb.BP_HARDWARE_WATCHPOINT:
                 bp.delete()
                 raise gdb.error("no hardware watchpoint is available for the cursor")
-            arena.update(addr=addr, size=t.sizeof, pointer=pointer, base=base, bp=bp, free=None)
+            arena.update(addr=addr, size=t.sizeof, pointer=pointer, base=base, base_at=base_at, base_size=base_size, bp=bp, free=None, marks=set())
             res["cursor"] = {"address": addr, "size": t.sizeof, "pointer": pointer, "base": base}
+        free = read_free()
     except gdb.error as e:
         note("the cursor could not be followed: %s" % e)
         res["cursor_lost"] += 1
         return
-    free = read_free()
     if arena["free"] is not None and free != arena["free"]:
         moved(arena["free"], free, None)
     arena["free"] = free
+    arena["marks"].add(free)
+    if not arena["pointer"]:
+        arena["marks"].add(arena["base"])
     place_free_watch()
 
 
 def new_chunk():
-    """The arena went on in another chunk: the free space at the last
-    chunk's cursor is no longer watched, and the block whose edge stood
-    there can no longer be decided. Blocks' own padding stays theirs."""
+    """The arena went on in another chunk, which may be the same bytes
+    handed out again from another cursor (a pool made afresh over one
+    buffer, a chunk the project's cache hands out again): everything known
+    of the last is over. No block's edge can be decided from here, its own
+    padding's included, and the writes into the free space whose cursor
+    move was not seen decide nothing."""
     res["chunks"] += 1
-    end_account(arena["last"], "chunk")
+    for account in list(live.values()):
+        end_account(account, "chunk")
     del regions[:]
-    close_open(None, None, None)
+    hold_open("chunk")
     unproven()
     arena["proven"] = False
+    arena["marks"] = set()
+
+
+def rechunk(base):
+    """The arena's start moved: another chunk, handed out from its start.
+    The followed calls in progress hand out from there."""
+    new_chunk()
+    arena["base"] = base
+    free = read_free()
+    arena["free"] = free
+    arena["marks"] = {base, free}
+    for calls in pending.values():
+        for alloc in calls:
+            alloc["c0"], alloc["c1"], alloc["below"] = base, free, None
+    place_free_watch()
+
+
+def base_now():
+    """The arena's start as it reads now; None, counted as a cursor not
+    followed, where it cannot be read (the arena's own record gone)."""
+    try:
+        return read_base()
+    except gdb.error as e:
+        note("the cursor could not be followed: the arena's start could not be read: %s" % e)
+        res["cursor_lost"] += 1
+        return None
 
 
 def on_cursor():
-    """The cursor's watch: the cursor changed, on the selected thread."""
-    if arena["addr"] is None:
+    """The cursor's watch: the cursor changed, on the selected thread, while
+    a thread is inside the watched function (once none is, the move is read
+    at the next entry). An offset cursor whose arena's start moved went on
+    in another chunk. A cursor that can no longer be read is not followed."""
+    if arena["addr"] is None or not arena["on"]:
         return
-    free = read_free()
+    base = base_now()
+    if base is None:
+        return
+    try:
+        if base != arena["base"]:
+            rechunk(base)
+            return
+        free = read_free()
+    except gdb.error as e:
+        note("the cursor could not be followed: %s" % e)
+        res["cursor_lost"] += 1
+        return
     if arena["free"] is None:
         arena["free"] = free
     elif free != arena["free"]:
         moved(arena["free"], free, gdb.selected_thread().ptid[1])
         arena["free"] = free
+    arena["marks"].add(free)
     place_free_watch()
 
 
 def moved(f0, f1, lwp):
     """The cursor moved from f0 to f1, on thread `lwp` (None: while nothing
-    watched it). Forward, the bytes between were handed out, by the followed
-    call in progress on that thread, or by code no followed call is (another
-    way into the arena, a block grown in place, an allocator call the
-    debugger could not follow), and the block whose edge stood at f0 is
-    covered. Back, the arena was reset: every hand-out at or past f1 is
-    over."""
+    watched it). Forward, the bytes between were handed out: by the
+    followed call in progress on that thread, which ends at its return the
+    block whose edge stood at f0 (`below`, whose past the bytes the call
+    skipped before its own block are); or by code no followed call is
+    (another way into the arena, a block grown in place, an allocator call
+    the debugger could not follow), which covers the block whose edge stood
+    at f0, or whose hand-out ended there (grown in place over its own
+    padding). Back, the arena was reset, where an offset cursor moved within
+    its start or a pointer cursor went back to a point it was seen at in
+    this chunk: every hand-out at or past f1 is over. Back elsewhere is
+    another chunk below, which nothing tells from a reset to a point not
+    seen: everything known is over."""
     calls = pending.get(lwp) if lwp is not None else None
     if f1 > f0:
-        end_account(arena["last"], "covered")
         if calls:
+            alloc = calls[-1]
+            if alloc.get("below") is None and arena["last"] is not None:
+                alloc["below"] = arena["last"]
+                arena["last"] = None
             for alloc in calls:
                 alloc["c1"] = max(alloc["c1"], f1)
             close_open(f0, f1, "call")
         else:
+            end_account(arena["last"], "covered")
+            grown = regions[-1] if regions and regions[-1]["kind"] == "block" and regions[-1]["end"] == f0 else None
+            if grown is not None:
+                end_account(accounts.get(grown["call"]), "covered")
             who = writer() if lwp is not None else None
             regions.append({"start": f0, "end": f1, "kind": "other", "site": who["site"] if who else None})
             res["others"] += 1
             close_open(f0, f1, who)
-    else:
+    elif not arena["pointer"] or f1 in arena["marks"]:
         res["resets"] += 1
         for region in [r for r in regions if r["end"] > f1]:
             regions.remove(region)
@@ -752,18 +897,24 @@ def moved(f0, f1, lwp):
                 end_account(accounts.get(region["call"]), "reset")
         end_account(arena["last"], "reset")
         close_open(None, None, None)
+    else:
+        new_chunk()
+        arena["marks"] = {f1}
+        for allocs in pending.values():
+            for alloc in allocs:
+                alloc["c0"], alloc["c1"], alloc["below"] = f1, f1, None
 
 
 def close_open(f0, f1, by):
     """Decide the writes into the free space made since the cursor last
     moved, now that it covers [f0, f1), or at none of its moves (f0 None: a
-    reset, another chunk, the watched function's exit, the end of the run).
-    A write the followed call covers (`by` "call") came first: it is the
-    write's. One another hand-out covers whole, made by the activation that
-    wrote it (`by`, the code that moved the cursor), was that code's to
+    reset, the watched function's exit, the end of a run followed to its
+    end). A write the followed call covers (`by` "call") came first: it is
+    the write's. One another hand-out covers whole, made by the activation
+    that wrote it (`by`, the code that moved the cursor), was that code's to
     write (`append`); one covered in part, or by other code, cannot be told
     (`other`). One not covered was a write into the free space."""
-    for hit, who in open_hits:
+    for hit, who, _ in open_hits:
         claim = None
         if hit["changed"] and f0 is not None and by != "call":
             lo = hit["address"] + min(hit["changed"])
@@ -782,10 +933,34 @@ def close_open(f0, f1, by):
                 res["hits"].append(hit)
         elif arena["proven"]:
             res["plain"] += 1
-            res["hits"].append(hit)
+            keep_plain(hit)
         else:
             waiting.append(hit)
     del open_hits[:]
+
+
+def hold_open(claim):
+    """The writes into the free space not yet decided, left undecided: the
+    arena went on in another chunk (`chunk`), or the script stopped
+    following the run (`cut`), before the cursor's next move said whose
+    they were."""
+    for hit, _, _ in open_hits:
+        hit["claim"] = claim
+        res["undecided"] += 1
+        if res["undecided"] <= MAX_HITS:
+            res["hits"].append(hit)
+    del open_hits[:]
+
+
+def keep_plain(hit):
+    """A hit that decides, counted by the caller: the first MAX_HITS are
+    kept, each with the block it names listed."""
+    if res["plain"] > MAX_HITS:
+        return
+    named = hit["free"]["call"] if hit.get("free") else (hit.get("arm") or {}).get("call")
+    if named:
+        name_block(named)
+    res["hits"].append(hit)
 
 
 def prove():
@@ -795,7 +970,7 @@ def prove():
     arena["proven"] = True
     for hit in waiting:
         res["plain"] += 1
-        res["hits"].append(hit)
+        keep_plain(hit)
     del waiting[:]
 
 
@@ -825,13 +1000,16 @@ def on_alloc():
         res["allocs"] += 1
         call = res["allocs"]
     frame = gdb.newest_frame()
+    site = call_site(frame) if SPEC["mode"] == "block" else {}
+    if SPEC["mode"] == "block":
+        round_over(site)
     try:
         size = 1
         for name in SPEC.get("size", []):
             size *= parameter(frame, name)
         following(frame, "returned", size=size, call=call)
         if SPEC["mode"] == "block":
-            pending.setdefault(gdb.selected_thread().ptid[1], []).append({"call": call, "c0": arena["free"], "c1": arena["free"], "site": call_site(frame)})
+            pending.setdefault(gdb.selected_thread().ptid[1], []).append({"call": call, "c0": arena["free"], "c1": arena["free"], "site": site, "below": None})
     except gdb.error as e:
         # A call whose block cannot be known (the allocator inlined where
         # its breakpoint caught it, its size unread). In block mode its move
@@ -850,8 +1028,18 @@ def keep_account(account):
     accounts[account["call"]] = account
     if len(res["blocks"]) < MAX_BLOCKS or (SPEC.get("window") or {}).get("block") == account["call"]:
         res["blocks"].append(account)
+        listed.add(account["call"])
     else:
         res["blocks_unrecorded"] += 1
+
+
+def name_block(call):
+    """A block a write that decides names is listed, whatever its place: a
+    replay's window is made from its account."""
+    if call in accounts and call not in listed:
+        res["blocks"].append(accounts[call])
+        listed.add(call)
+        res["blocks_unrecorded"] -= 1
 
 
 def on_return(bp):
@@ -869,35 +1057,54 @@ def on_return(bp):
     alloc = next((a for a in calls if a["call"] == bp.call), None)
     if alloc is not None:
         calls.remove(alloc)
-    account = {"call": bp.call, "size": bp.size, "site": alloc["site"] if alloc else {}, "edge": "none", "watched": False, "until": None, "ended": None}
+    # The block whose edge stood where this call began to move the cursor.
+    below = alloc.get("below") if alloc else None
+    account = {"call": bp.call, "size": bp.size, "address": bp.pointer or 0, "site": alloc["site"] if alloc else {}, "edge": "none", "watched": False, "until": None, "ended": None}
     keep_account(account)
+    c0, c1 = (alloc["c0"], alloc["c1"]) if alloc else (None, None)
+    end = (bp.pointer or 0) + bp.size
     if not any(entries.values()):
         # Called while the watched function ran, returned after it did: no
         # write it makes can be past this block.
         account["late"] = True
-        window_update()
-        return
-    if not bp.pointer:
+    elif not bp.pointer:
         # The allocator handed out no block: nothing can be written past it.
         res["nulls"] += 1
         account["null"] = True
-        window_update()
-        return
-    c0, c1 = (alloc["c0"], alloc["c1"]) if alloc else (None, None)
-    end = bp.pointer + bp.size
-    if c0 is None or c1 is None:
+    elif c0 is None or c1 is None:
         inconsistent("the cursor `%s` was not read when %s() handed out block #%d" % (SPEC["cursor"], SPEC["allocator"], bp.call))
+    elif c0 == c1 == bp.pointer and bp.size == 0:
+        # A request for no bytes, served at the cursor without moving it:
+        # what lies past it is what lay past the hand-out before it.
+        account["edge"] = "zero"
+        account["watched"] = True
     elif c1 <= c0:
         inconsistent("%s() handed out block #%d at %#x without moving the cursor `%s` (it stayed at %#x): it is not the cursor of the arena that block came from, or the block came from a free list" % (SPEC["allocator"], bp.call, bp.pointer, SPEC["cursor"], c0))
     elif not (c0 <= bp.pointer and end <= c1):
         inconsistent("%s() handed out block #%d at [%#x, %#x), outside the bytes its call moved the cursor `%s` over, [%#x, %#x)" % (SPEC["allocator"], bp.call, bp.pointer, end, SPEC["cursor"], c0, c1))
-    if res["inconsistent"] is not None:
+    if account.get("late") or account.get("null") or account["edge"] == "zero" or res["inconsistent"] is not None:
+        end_account(below, "covered")
         window_update()
         return
     prove()
+    # A block's padding that this block lies over is no longer that block's.
+    for watch in [w for w in watches if w.get("kind") == "padding" and w["start"] < c1 and w["start"] + w["n"] > bp.pointer]:
+        end_watch(watch, "covered")
     regions.append({"start": c0, "end": c1, "kind": "block", "call": bp.call, "site": account["site"]})
+    live[bp.call] = account
+    side = SPEC.get("side", "after")
+    if below is not None and below.get("until") is None:
+        # The bytes the call skipped before its block (the arena aligns the
+        # block's start) are no object's: they lie past the block whose
+        # edge stood where the call began, as its own padding.
+        start, n = span_within(c0, bp.pointer, "after") if side == "after" else (None, 0)
+        if start is None:
+            end_account(below, "covered")
+        else:
+            below["edge"] = "padding"
+            below["watched"] = watch_bytes(start, n, {"address": below["address"], "size": below["size"], "allocator": SPEC["allocator"], "call": below["call"]}, "padding") is not None
     info = {"address": bp.pointer, "size": bp.size, "allocator": SPEC["allocator"], "call": bp.call}
-    if SPEC.get("side", "after") == "before":
+    if side == "before":
         # The bytes before the block are its own padding where its call
         # moved the cursor over them; else they are the hand-out before it.
         start, n = span_within(c0, bp.pointer, "before")
@@ -919,42 +1126,114 @@ def on_return(bp):
     window_update()
 
 
+def window_lines():
+    """The lines of a replay's window: where the watched function stood at
+    the write that held, or every line a fix wrote in that line's place."""
+    w = SPEC["window"]
+    return {int(line) for line in (w.get("lines") or [w["line"]])}
+
+
+def window_open():
+    return bool(window["bps"]) and not window["broken"] and not window["failed"] and not window["closed"]
+
+
 def window_decidable():
     """Whether the window's block's edge can be decided now: watched in its
     own padding or at the cursor, and not ended. A null return has no block
-    to write past."""
+    to write past, and a block of no bytes none of its own."""
     account = accounts.get(SPEC["window"]["block"])
-    if account is None or account.get("null"):
+    if account is None or account.get("null") or account.get("edge") == "zero":
         return True
     return account["until"] is None and account["watched"] and account["edge"] in ("padding", "cursor")
 
 
 def window_update():
-    """A replay's window line is stopped at only while the watched function
-    runs, its block has been handed out, and that block's edge cannot be
-    decided."""
-    bp = window["bp"]
-    if bp is None or window["failed"]:
+    """A replay's window lines are stopped at while the watched function
+    runs and the window's block has been handed out: until one of them ran
+    with the block's edge watched, and again once that edge cannot be
+    decided, while the block's round lasts."""
+    if not window["bps"]:
         return
-    try:
-        want = any(entries.values()) and SPEC["window"]["block"] in accounts and not window_decidable()
-        if bp.enabled != want:
-            bp.enabled = want
-    except RuntimeError:
-        window["bp"] = None
+    want = window_open() and any(entries.values()) and SPEC["window"]["block"] in accounts and (not window["ran"] or not window_decidable())
+    for bp in window["bps"]:
+        try:
+            if bp.enabled != want:
+                bp.enabled = want
+        except RuntimeError:
+            window["broken"] = True
 
 
-def on_window():
-    """The window's line ran, on the selected thread, while the block's edge
-    could not be decided: if the watched function runs on that thread, a
-    write past the block there would not have been seen."""
-    lwp = gdb.selected_thread().ptid[1]
-    if not thread_inside(lwp):
-        return
+def window_fail():
     res["window"]["undecidable"] += 1
     res["window"]["frames"] = frames(8)
     window["failed"] = True
-    window["bp"].enabled = False
+    window_update()
+
+
+def same_file(full, relative):
+    return full == relative or full.endswith("/" + relative)
+
+
+def window_in_progress():
+    """Whether a thread inside the watched function stands in one of the
+    window's lines now: its innermost frame of the function is at that line
+    (the line's own code, or a call made from it). A stack that cannot be
+    read to the function is taken to."""
+    try:
+        me = gdb.selected_thread()
+    except (gdb.error, RuntimeError):
+        return True
+    file, lines = SPEC["window"]["file"], window_lines()
+    try:
+        for thread in gdb.selected_inferior().threads():
+            if not entries.get(thread.ptid[1]):
+                continue
+            thread.switch()
+            frame, depth = gdb.newest_frame(), 0
+            while frame is not None:
+                if own_name(frame.name()) == SPEC["at"]:
+                    sal = frame.find_sal()
+                    if sal.symtab is not None and same_file(sal.symtab.fullname(), file) and int(sal.line or 0) in lines:
+                        return True
+                    break
+                depth += 1
+                if depth >= MAX_WALK:
+                    return True
+                frame = frame.older()
+        return False
+    except (gdb.error, RuntimeError):
+        return True
+    finally:
+        try:
+            me.switch()
+        except (gdb.error, RuntimeError):
+            pass
+
+
+def round_over(site):
+    """A followed allocation from `site` begins: where a replay's window line
+    already ran with the window block's edge watched and that block was
+    made at the same site, its round is over, and the line's later runs are
+    the next block's."""
+    k = (SPEC.get("window") or {}).get("block")
+    if window_open() and window["ran"] and k in accounts and site and site == accounts[k].get("site"):
+        window["closed"] = True
+        window_update()
+
+
+def on_window():
+    """A window line ran, on the selected thread, while the watched function
+    runs there: with the window block's edge watched, the block's round has
+    reached the line; with it undecidable, a write past the block there
+    would not have been seen."""
+    lwp = gdb.selected_thread().ptid[1]
+    if not window_open() or not thread_inside(lwp):
+        return
+    if window_decidable():
+        window["ran"] = True
+        window_update()
+    else:
+        window_fail()
 
 
 def on_release():
@@ -1032,17 +1311,36 @@ def on_hit(watch):
             res["hits"].append(hit)
         return
     if watch.get("kind") == "free":
+        base = base_now()
+        if base != arena["base"]:
+            # The arena's start moved and its cursor did not: another chunk,
+            # where these bytes may be no free space.
+            hit["claim"] = "chunk"
+            res["undecided"] += 1
+            if res["undecided"] <= MAX_HITS:
+                res["hits"].append(hit)
+            if base is not None:
+                rechunk(base)
+            return
         # Decided at the cursor's next move: what was handed out last below
         # it, and who wrote.
         last = regions[-1] if regions and regions[-1]["end"] == arena["free"] else None
         call = last.get("call", 0) if last else 0
         hit["free"] = {"last": last["kind"] if last else "none", "call": call, "size": accounts[call]["size"] if call in accounts else 0}
-        open_hits.append((hit, writer()))
+        who = writer()
+        key = ((who["lwp"], who["function"], who["sp"]) if who else None, watch["start"] + min(changed) if changed else 0, watch["start"] + max(changed) if changed else -1, last and (last["kind"], call))
+        for _, _, seen in open_hits:
+            if seen == key:
+                return
+        if len(open_hits) >= MAX_OPEN:
+            res["open_dropped"] += 1
+            return
+        open_hits.append((hit, who, key))
         return
     if watch.get("kind") == "padding":
         hit["padding"] = True
     res["plain"] += 1
-    res["hits"].append(hit)
+    keep_plain(hit)
 
 
 ARGUMENT_REGISTERS = {"aarch64": ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"], "x86-64": ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]}
@@ -1196,9 +1494,12 @@ def main():
         # cannot be decided.
         res["window"] = {"set": False, "undecidable": 0}
         try:
-            window["bp"] = gdb.Breakpoint("%s:%d" % (SPEC["window"]["file"], int(SPEC["window"]["line"])))
-            window["bp"].enabled = False
+            for line in sorted(window_lines()):
+                bp = gdb.Breakpoint("%s:%d" % (SPEC["window"]["file"], line))
+                window["bps"].append(bp)
+                bp.enabled = False
         except (gdb.error, RuntimeError) as e:
+            window["broken"] = True
             note("the window's line could not be stopped at: %s" % e)
     if not step("run"):
         return
@@ -1268,7 +1569,7 @@ def main():
                         on_alloc()
                     elif bp is arena["bp"]:
                         on_cursor()
-                    elif bp is window["bp"]:
+                    elif any(bp is w for w in window["bps"]):
                         on_window()
                     else:
                         for watch in list(watches):
@@ -1276,6 +1577,9 @@ def main():
                                 on_hit(watch)
                 except gdb.error as e:
                     note(e)
+            if SPEC["mode"] == "block":
+                # What the handlers ended is read before the program runs on.
+                window_update()
             if switched_off and len(hit_by) == 1 and hit_by[0] is alloc_bp and (res["allocs"], res["lost"]) == before:
                 # A stop of the allocator's after the watched function
                 # returned, which only turned following off: it counts for
@@ -1316,14 +1620,19 @@ finally:
             gdb.execute("kill", to_string=True)
     except gdb.error:
         pass
-    # The writes into the free space still open were made into bytes no
-    # move of the cursor handed out after them; those of a chunk no followed
-    # block showed the cursor to be the arena's for decide nothing.
-    close_open(None, None, None)
+    # The writes into the free space still open: in a run followed to its
+    # end, made into bytes no move of the cursor handed out after them; in
+    # one the script stopped following, before a move it never saw could
+    # say whose they were. Those of a chunk no followed block showed the
+    # cursor to be the arena's for decide nothing.
+    if res["cut"] or res["truncated"]:
+        hold_open("cut")
+    else:
+        close_open(None, None, None)
     unproven()
     if res["window"] is not None:
         try:
-            res["window"]["set"] = window["bp"] is not None and window["bp"].is_valid() and not window["bp"].pending
+            res["window"]["set"] = bool(window["bps"]) and not window["broken"] and all(bp.is_valid() and not bp.pending for bp in window["bps"])
         except RuntimeError:
             res["window"]["set"] = False
     with open(OUT, "w") as f:

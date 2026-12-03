@@ -797,7 +797,7 @@ async fn run_each(sandbox: &dyn Sandbox, job: &ClusterJob, evidence: &Evidence, 
         let moving = alone && !diff.trim().is_empty();
         let patched = if moving { Arc::new(crate::upstream::moved_ties(&r.target, diff)) } else { Arc::clone(&r.target) };
         // An observed state's window, read on the patched tree's lines.
-        let observe = r.observe.as_ref().map(|p| if moving { p.moved(|file, line| crate::upstream::moved_line(diff, file, line)) } else { p.clone() });
+        let observe = r.observe.as_ref().map(|p| if moving { p.moved(|file, line| crate::upstream::moved_lines(diff, file, line)) } else { p.clone() });
         let (record, obs, text) = execute_run(sandbox, &patched, &job.settings, evidence, iteration, &r.build, &r.run, Some(repeat), observe.as_ref(), r.peer.as_ref()).await?;
         let still = record.matched_expected;
         // A state that could not be observed says nothing: it is not silence.

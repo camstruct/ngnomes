@@ -118,16 +118,18 @@ impl Plan {
     }
 
     /// The plan for a replay on a tree whose lines `moved` reads: a line of
-    /// the tree as scanned to the line it stands at there, or `None` where
-    /// the changes deleted it. The window's lines move; one that is gone
-    /// leaves the window unreadable there.
-    pub fn moved(&self, moved: impl Fn(&str, u32) -> Option<u32>) -> Plan {
+    /// the tree as scanned to the lines it stands at there (one where it
+    /// moved, every line written in its place where the changes rewrote it,
+    /// none where they deleted it). The window's lines move; one that is
+    /// gone leaves the window unreadable there.
+    pub fn moved(&self, moved: impl Fn(&str, u32) -> Vec<u32>) -> Plan {
         let mut plan = self.clone();
         if let Some(w) = plan.window.as_mut() {
-            match (moved(&w.site_file, w.site_line), moved(&w.file, w.line)) {
-                (Some(site), Some(line)) => {
-                    w.site_line = site;
-                    w.line = line;
+            let (sites, lines) = (moved(&w.site_file, w.site_line), moved(&w.file, w.line));
+            match (sites.first(), lines.first()) {
+                (Some(&site), Some(&line)) => {
+                    (w.site_line, w.line) = (site, line);
+                    (w.site_lines, w.lines) = (sites, lines);
                 }
                 (site, _) => {
                     let gone = if site.is_none() { format!("{}:{}", w.site_file, w.site_line) } else { format!("{}:{}", w.file, w.line) };
@@ -625,10 +627,14 @@ pub struct Raw {
     /// A replay's window: whether its line could be stopped at, and how
     /// often it ran while its block's edge could not be decided.
     pub window: Option<WindowSeen>,
-    /// Each followed allocation's account, in the order made (block mode).
+    /// Each followed allocation's account, in the order made (block mode):
+    /// the first 2048, and every block a write that decides names.
     pub blocks: Vec<Account>,
     /// Followed allocations past those `blocks` lists.
     pub blocks_unrecorded: u64,
+    /// Block mode: writes into the free space past the 512 the script keeps
+    /// between two moves of the cursor, never decided.
+    pub open_dropped: u64,
 }
 
 /// The arena's cursor as the script read it (block mode).
@@ -661,8 +667,11 @@ pub struct Account {
     /// the caller's frame at the allocator's entry.
     pub site: Site,
     /// What lay past the block's edge: `padding` (bytes its own call moved
-    /// the cursor over, watched), `cursor` (the free space, watched while
-    /// it lay there) or `none` (another hand-out's bytes: never decided).
+    /// the cursor over, or the next call skipped before its own block,
+    /// watched), `cursor` (the free space, watched while it lay there),
+    /// `zero` (a block of no bytes at the cursor: what lies past it is what
+    /// lay past the hand-out before it) or `none` (another hand-out's
+    /// bytes: never decided).
     pub edge: String,
     /// Whether its edge was watched.
     pub watched: bool,
@@ -670,9 +679,13 @@ pub struct Account {
     /// decided, and why: `covered` (the bytes there were handed out),
     /// `slots` (its padding watch gave its register to a newer one),
     /// `reset` (the arena took it back), `chunk` (the arena went on in
-    /// another chunk). `None` where it could be to the end of the run.
+    /// another chunk, which may be the same bytes handed out again), `left`
+    /// (no thread was inside the watched function any more, after
+    /// `left_at` of its entries, and nothing watched the arena until one
+    /// was again). `None` where it could be to the end of the run.
     pub until: Option<u64>,
     pub ended: Option<String>,
+    pub left_at: Option<u64>,
     /// The call returned no block.
     pub null: bool,
     /// The call returned after the watched function had: no write it makes
@@ -1098,6 +1111,8 @@ fn attribute(hit: &Hit, p: &StatePrediction, facts: &Facts, workdir: &str) -> At
                     match hit.claim.as_deref() {
                         Some("append") => return Dismissed(format!("{writer}() at {place} wrote into the arena's free space and then handed those bytes out itself, moving the cursor past them: an append")),
                         Some("unproven") => return Undecided(format!("{writer}() at {place} wrote where the cursor `{cursor}` says the arena's free space begins, but no block {allocator}() handed out while {at}() ran lay where its call moved that cursor, so it never showed itself to be the arena's fill mark, and whether those bytes were free is not known"), true),
+                        Some("cut") => return Undecided(format!("{writer}() at {place} wrote into the arena's free space, and the debugger stopped following the run before the cursor's next move said whose those bytes were"), true),
+                        Some("chunk") => return Undecided(format!("{writer}() at {place} wrote into the arena's free space, and the arena then went on in another chunk, which may hand the same bytes out again, before the cursor's next move said whose they were"), true),
                         Some(_) => return Undecided(format!("{writer}() at {place} wrote into the arena's free space, which a hand-out other code made then covered: whether the write was that hand-out's or one past the block before it cannot be told"), true),
                         None => {}
                     }
@@ -1315,6 +1330,9 @@ fn trigger_violations(plan: &Plan, facts: &Facts, workdir: &str, trigger: &std::
     if unknown {
         return unobserved(lost_reason(raw, &plan.prediction, "triggering run"));
     }
+    if raw.open_dropped > 0 {
+        return unobserved(format!("on the triggering run {} write(s) into the arena's free space came past those the debugger keeps between two moves of the cursor, and were never decided; shorten the input", raw.open_dropped));
+    }
     if raw.truncated {
         return unobserved("the triggering run was stopped after too many debugger stops before any write outside the object was seen; watch a function that is entered less often, or shorten the input".into());
     }
@@ -1351,14 +1369,22 @@ fn trigger_violations(plan: &Plan, facts: &Facts, workdir: &str, trigger: &std::
 /// followed block did not lie where its call moved it.
 fn cursor_unread(raw: &Raw, p: &StatePrediction, run: &str) -> Option<String> {
     let StatePrediction::WriteOutsideObject { at, object: WatchedObject::Block { cursor, .. }, .. } = p else { return None };
+    // An arena is followed from the cursor as the function reads it at its
+    // entry: one made there, or kept in the function's own locals, is not.
+    const MADE: &str = "the arena must exist, in the chunk its blocks come from, when {at}() is entered: let the driver make it, or take a first block, before it calls {at}(), and name an {at}() the arena outlives";
     if let Some(why) = &raw.inconsistent {
-        return Some(format!("on the {run} {why}: name as `cursor` the arena's fill mark as {at}() reads it, the variable every hand-out of the arena moves"));
+        return Some(format!("on the {run} {why}: name as `cursor` the arena's fill mark as {at}() reads it, the variable every hand-out of the arena moves; {}", MADE.replace("{at}", at)));
     }
     if raw.cursor.is_none() || raw.cursor_lost > 0 {
         let errors = raw.errors.iter().filter(|e| e.contains("cursor")).cloned().collect::<Vec<_>>().join("; ");
-        return Some(format!("on the {run} the arena's cursor `{cursor}` could not be followed{}", if errors.is_empty() { String::new() } else { format!(" ({errors})") }));
+        return Some(format!("on the {run} the arena's cursor `{cursor}` could not be followed{}; {}", if errors.is_empty() { String::new() } else { format!(" ({errors})") }, MADE.replace("{at}", at)));
     }
     None
+}
+
+/// Lines of one file, as a reader writes them: `12` or `12,13`.
+fn lines(lines: &[u32]) -> String {
+    lines.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
 }
 
 /// Where a block-mode run's silence was not watched, and why. A run of the
@@ -1374,7 +1400,7 @@ fn cursor_unread(raw: &Raw, p: &StatePrediction, run: &str) -> Option<String> {
 fn silence_gap(raw: &Raw, plan: &Plan, workdir: &str) -> Option<String> {
     let StatePrediction::WriteOutsideObject { at, object: WatchedObject::Block { allocator, .. }, .. } = &plan.prediction else { return None };
     let gap = |a: &Account| -> Option<String> {
-        if a.null || a.late {
+        if a.null || a.late || a.edge == "zero" {
             return None;
         }
         if a.edge == "none" {
@@ -1386,7 +1412,10 @@ fn silence_gap(raw: &Raw, plan: &Plan, workdir: &str) -> Option<String> {
         match a.ended.as_deref() {
             Some("covered") => Some(format!("the bytes past block #{}'s edge were handed out while {at}() ran (after {} allocation(s) of {allocator}()'s), and from then on a write there could be their new owner's", a.call, a.until.unwrap_or(0))),
             Some("slots") => Some(format!("block #{}'s padding watch gave its debug register to a newer one (two are watched at a time)", a.call)),
-            Some("chunk") => Some(format!("the arena went on in another chunk, and the free space past block #{} was no longer watched", a.call)),
+            Some("chunk") => Some(format!("the arena went on in another chunk, which may hand the same bytes out again, and the bytes past block #{} were no longer watched", a.call)),
+            // The function ran again after the activation that took it left,
+            // while nothing watched what the arena did in between.
+            Some("left") if a.left_at.is_some_and(|n| raw.at_hits > n) => Some(format!("{at}() was entered again after the activation that took block #{} returned, and nothing watched what the arena did with the bytes past it in between", a.call)),
             _ => None,
         }
     };
@@ -1395,14 +1424,14 @@ fn silence_gap(raw: &Raw, plan: &Plan, workdir: &str) -> Option<String> {
         (Some(w), None) => {
             let seen = raw.window.clone().unwrap_or_default();
             match raw.blocks.iter().find(|a| a.call == w.block) {
-                _ if !seen.set => Some(format!("{}:{}, the line where {at}() stood at the write that held, could not be stopped at", w.file, w.line)),
-                Some(a) if !a.null && (relative(&a.site.file, workdir).as_deref(), a.site.line) != (Some(w.site_file.as_str()), w.site_line) => {
-                    Some(format!("block #{} was handed out at {}:{} on this run, where the run that held made it at {}:{}", w.block, relative(&a.site.file, workdir).unwrap_or_default(), a.site.line, w.site_file, w.site_line))
+                _ if !seen.set => Some(format!("{}:{}, the line where {at}() stood at the write that held, could not be stopped at", w.file, lines(&w.at()))),
+                Some(a) if !a.null && (relative(&a.site.file, workdir).as_deref() != Some(w.site_file.as_str()) || !w.sites().contains(&a.site.line)) => {
+                    Some(format!("block #{} was handed out at {}:{} on this run, where the run that held made it at {}:{}", w.block, relative(&a.site.file, workdir).unwrap_or_default(), a.site.line, w.site_file, lines(&w.sites())))
                 }
                 // Not made: nothing could be written past it.
                 None if raw.allocs < w.block => None,
                 None => Some(format!("{allocator}()'s allocation #{} could not be followed to its block", w.block)),
-                _ if seen.undecidable > 0 => Some(format!("{}:{}, where {at}() stood at the write that held, ran while block #{}'s edge could not be decided (the bytes past it handed out, its watch given up, or the arena in another chunk), so a write past it there would not have been seen", w.file, w.line, w.block)),
+                _ if seen.undecidable > 0 => Some(format!("{}:{}, where {at}() stood at the write that held, ran or stood in progress while block #{}'s edge could not be decided (the bytes past it handed out, its watch given up, the arena in another chunk, or the function entered again), so a write past it there would not have been seen", w.file, lines(&w.at()), w.block)),
                 _ => None,
             }
         }
@@ -1411,6 +1440,8 @@ fn silence_gap(raw: &Raw, plan: &Plan, workdir: &str) -> Option<String> {
             let returned = raw.blocks.len() as u64 + raw.blocks_unrecorded;
             if raw.lost > 0 {
                 Some(lost_reason(raw, &plan.prediction, "").replace("such a block cannot be told from a watched one, so nothing after the first such call shows either way", "a write into such a block's own padding would not have been seen"))
+            } else if raw.open_dropped > 0 {
+                Some(format!("{} write(s) into the arena's free space came past those the debugger keeps between two moves of the cursor, and were never decided", raw.open_dropped))
             } else if raw.allocs > returned {
                 Some(format!("{} call(s) of {allocator}() made while {at}() ran did not return while the debugger followed them, so where their blocks ended is not known", raw.allocs - returned))
             } else {
@@ -1471,6 +1502,9 @@ pub fn decide(plan: &Plan, target: &Target, facts: &Facts, workdir: &str, run: &
     }
     // A control that shows the same kind of write, or one that cannot be
     // told from it, does not set the triggering run's apart.
+    if control.open_dropped > 0 {
+        return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but on the control run {} write(s) into the arena's free space were never decided, so the control does not set it apart", control.open_dropped));
+    }
     for h in &control.hits {
         match attribute(h, &plan.prediction, facts, workdir) {
             Attributed::Violation(v) => return Decision::of(ObservationStatus::Unobserved, format!("the triggering run shows the {label}, but the control run shows the same kind of {kind} ({}() at {} {}): either this is what the code does with any input, or the control input is not benign. Choose an object whose neighbour only the defect writes, or a control that fits", v.writer, v.place, v.what)),
@@ -1493,7 +1527,7 @@ pub fn decide(plan: &Plan, target: &Target, facts: &Facts, workdir: &str, run: &
     let window = match (&plan.prediction, trigger) {
         (StatePrediction::WriteOutsideObject { object: WatchedObject::Block { .. }, .. }, Ok(raw)) => first.call.zip(first.stood.clone()).and_then(|(block, (file, line))| {
             let site = &raw.blocks.iter().find(|a| a.call == block)?.site;
-            Some(BlockWindow { block, site_file: relative(&site.file, workdir)?, site_line: site.line, file, line })
+            Some(BlockWindow { block, site_file: relative(&site.file, workdir)?, site_line: site.line, file, line, ..Default::default() })
         }),
         _ => None,
     };
@@ -1617,7 +1651,7 @@ pub async fn run(sandbox: &dyn Sandbox, target: &Target, settings: &RunSettings,
     // A replay's window: the script stops at its line while its block's
     // edge cannot be decided.
     if let (Some(w), None, Some("block")) = (&plan.window, &plan.window_gone, spec["mode"].as_str()) {
-        spec["window"] = json!({"block": w.block, "file": w.file, "line": w.line});
+        spec["window"] = json!({"block": w.block, "file": w.file, "line": w.line, "lines": w.at()});
     }
     let control = plan.prediction.needs_control();
     if let Err(e) = direct(run).and_then(|_| if control { direct(&plan.control_run) } else { Ok(()) }) {
@@ -2383,7 +2417,7 @@ sys.exit(99)
         for (gap, why) in [
             (account(1, "cursor", Some("covered"), 5), "the bytes past block #1's edge were handed out while copy() ran"),
             (account(1, "padding", Some("slots"), 5), "block #1's padding watch gave its debug register to a newer one"),
-            (account(1, "cursor", Some("chunk"), 5), "the arena went on in another chunk, and the free space past block #1 was no longer watched"),
+            (account(1, "cursor", Some("chunk"), 5), "the arena went on in another chunk, which may hand the same bytes out again, and the bytes past block #1 were no longer watched"),
             (account(1, "none", None, 5), "block #1's edge lay in the hand-out before it, so it was not watched"),
         ] {
             let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &silent(vec![gap, account(2, "cursor", None, 6)], 2, json!({})), None);
@@ -2391,13 +2425,30 @@ sys.exit(99)
         }
         let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &silent(vec![account(1, "padding", None, 5)], 3000, json!({"blocks_unrecorded": 2999})), None);
         assert!(d.status == ObservationStatus::Unobserved && d.why.contains("2999 more could not be checked"), "{}", d.why);
+        // A block whose activation of the function left: decided as far as
+        // there, and nothing is known past it only where the function ran
+        // again while nothing watched the arena in between.
+        let left = |at_hits: u64| {
+            let mut a = account(1, "padding", Some("left"), 5);
+            a["left_at"] = json!(1);
+            silent(vec![a], 1, json!({"at_hits": at_hits}))
+        };
+        assert_eq!(decide(&block_plan(), &t, &t.facts, "/work", "r", &left(1), None).status, ObservationStatus::NotHeld);
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &left(2), None);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("copy() was entered again after the activation that took block #1 returned"), "{}", d.why);
+        // A block of no bytes has no edge of its own.
+        let zero = silent(vec![account(1, "cursor", None, 5), json!({"call": 2, "size": 0, "edge": "zero", "watched": true, "site": {"function": "copy", "file": "/work/src/t.c", "line": 6}})], 2, json!({}));
+        assert_eq!(decide(&block_plan(), &t, &t.facts, "/work", "r", &zero, None).status, ObservationStatus::NotHeld);
+        // Writes into the free space the script did not keep were never decided.
+        let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &silent(vec![account(1, "cursor", None, 5)], 1, json!({"open_dropped": 3})), None);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("3 write(s) into the arena's free space came past those the debugger keeps"), "{}", d.why);
         // A field's watch moves with each entry, as ever.
         let field = raw(json!({"armed": 1, "at_hits": 1, "arm": rec_arm(), "end": {"exit": 0}, "hits": []}));
         let d = decide(&field_plan(), &t, &t.facts, "/work", "r", &field, None);
         assert!(d.status == ObservationStatus::NotHeld && d.why.contains("next to the member's edge at the function's latest entry") && !d.why.contains("cursor"), "{}", d.why);
         // A replay of a write past block #2, made at src/t.c:6, with copy()
         // at src/t.c:11: only that block counts.
-        let window = BlockWindow { block: 2, site_file: "src/t.c".into(), site_line: 6, file: "src/t.c".into(), line: 11 };
+        let window = BlockWindow { block: 2, site_file: "src/t.c".into(), site_line: 6, file: "src/t.c".into(), line: 11, ..Default::default() };
         let replay = Plan { window: Some(window.clone()), ..block_plan() };
         let seen = |undecidable: u64| json!({"window": {"set": true, "undecidable": undecidable}});
         for (blocks, allocs, extra, status, why) in [
@@ -2406,7 +2457,7 @@ sys.exit(99)
             // Never made: nothing could be written past it.
             (vec![account(1, "cursor", None, 5)], 1, seen(0), ObservationStatus::NotHeld, ""),
             (vec![account(1, "cursor", Some("covered"), 5), json!({"call": 2, "null": true, "edge": "none", "site": {"function": "copy", "file": "/work/src/t.c", "line": 6}})], 2, seen(0), ObservationStatus::NotHeld, ""),
-            (vec![account(1, "cursor", Some("covered"), 5), account(2, "cursor", Some("covered"), 6)], 3, seen(1), ObservationStatus::Unobserved, "src/t.c:11, where copy() stood at the write that held, ran while block #2's edge could not be decided"),
+            (vec![account(1, "cursor", Some("covered"), 5), account(2, "cursor", Some("covered"), 6)], 3, seen(1), ObservationStatus::Unobserved, "src/t.c:11, where copy() stood at the write that held, ran or stood in progress while block #2's edge could not be decided"),
             (vec![account(1, "cursor", Some("covered"), 5), account(2, "cursor", None, 7)], 2, seen(0), ObservationStatus::Unobserved, "block #2 was handed out at src/t.c:7 on this run, where the run that held made it at src/t.c:6"),
             (vec![account(1, "cursor", None, 5)], 2, seen(0), ObservationStatus::Unobserved, "pool_alloc()'s allocation #2 could not be followed to its block"),
             (vec![account(2, "cursor", None, 6)], 2, json!({"window": {"set": false, "undecidable": 0}}), ObservationStatus::Unobserved, "src/t.c:11, the line where copy() stood at the write that held, could not be stopped at"),
@@ -2415,12 +2466,19 @@ sys.exit(99)
             assert!(d.status == status && d.why.contains(why), "{why}: {}", d.why);
         }
         // A changes that deleted a line the window names: unreadable there.
-        let gone = replay.moved(|file, line| (file == "src/t.c" && line != 11).then_some(line + 2));
+        let gone = replay.moved(|file, line| if file == "src/t.c" && line != 11 { vec![line + 2] } else { vec![] });
         assert!(gone.window_gone.as_deref().is_some_and(|w| w.contains("the changes deleted src/t.c:11")), "{gone:?}");
         let d = decide(&gone, &t, &t.facts, "/work", "r", &silent(vec![account(2, "cursor", None, 6)], 2, seen(0)), None);
         assert!(d.status == ObservationStatus::Unobserved && d.why.contains("the changes deleted src/t.c:11"), "{}", d.why);
-        let moved = replay.moved(|_, line| Some(line + 2));
-        assert_eq!(moved.window, Some(BlockWindow { site_line: 8, line: 13, ..window.clone() }));
+        let moved = replay.moved(|_, line| vec![line + 2]);
+        assert_eq!(moved.window, Some(BlockWindow { site_line: 8, line: 13, site_lines: vec![8], lines: vec![13], ..window.clone() }));
+        // A site the changes rewrote over several lines: the block may be
+        // made at any of them.
+        let rewritten = replay.moved(|_, line| if line == 6 { vec![6, 7] } else { vec![line] });
+        let d = decide(&rewritten, &t, &t.facts, "/work", "r", &silent(vec![account(1, "cursor", Some("covered"), 5), account(2, "cursor", None, 7)], 2, seen(0)), None);
+        assert_eq!(d.status, ObservationStatus::NotHeld, "{}", d.why);
+        let d = decide(&rewritten, &t, &t.facts, "/work", "r", &silent(vec![account(1, "cursor", Some("covered"), 5), account(2, "cursor", None, 8)], 2, seen(0)), None);
+        assert!(d.status == ObservationStatus::Unobserved && d.why.contains("where the run that held made it at src/t.c:6,7"), "{}", d.why);
         // What holds gives the window: the block its padding or the free
         // space past it lay in, where that block was made, where copy() stood.
         let arm = json!({"address": 5000, "size": 16, "allocator": "pool_alloc", "call": 2, "watched": [5016, 8]});
@@ -2470,6 +2528,12 @@ sys.exit(99)
         assert!(d.status == ObservationStatus::NotHeld && d.why.contains("an append"), "{}", d.why);
         let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &run(free(Some("other"), "block")), None);
         assert!(d.status == ObservationStatus::Unobserved && d.why.contains("which a hand-out other code made then covered"), "{}", d.why);
+        // A write whose deciding move never came (the run cut short, the
+        // arena gone on in another chunk) decides nothing.
+        for (claim, why) in [("cut", "the debugger stopped following the run before the cursor's next move"), ("chunk", "the arena then went on in another chunk, which may hand the same bytes out again")] {
+            let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &run(free(Some(claim), "block")), None);
+            assert!(d.status == ObservationStatus::Unobserved && d.why.contains(why), "{claim}: {}", d.why);
+        }
         // On the control, a write that cannot be told does not set the
         // triggering run's apart; an append does.
         let d = decide(&block_plan(), &t, &t.facts, "/work", "r", &run(free(None, "block")), Some(&run(free(Some("other"), "block"))));

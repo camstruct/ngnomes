@@ -1750,12 +1750,17 @@ pub struct Observation {
 /// the run that showed it: the block (the run's `block`th followed
 /// allocation), the line of the call that made it (`site_file`,
 /// `site_line`), and the line where the watched function stood (`file`,
-/// `line`). A replay is silent of it only where its own block of that
-/// ordinal was made at the same place, and that line never ran, while the
-/// function ran, with the block's edge where no write past it could be
-/// seen. A replay on another tree reads the lines moved through its
-/// changes. A window recorded in another shape reads with no place, which
-/// no replay can match.
+/// `line`). A replay is silent of it where its own block of that ordinal
+/// was made at the same place, and that line neither ran nor stood in
+/// progress, while the function ran, with the block's edge where no write
+/// past it could be seen, within the block's round (until the line ran
+/// with the edge watched and the function took its next block from the
+/// same place, or left); and where that block was never made, or its call
+/// returned none. A replay on another tree reads the lines moved through
+/// its changes: a rewritten line is every line written in its place
+/// (`site_lines`, `lines`, empty where the line itself stands). A window
+/// recorded in another shape reads with no place, which no replay can
+/// match.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BlockWindow {
@@ -1764,6 +1769,22 @@ pub struct BlockWindow {
     pub site_line: u32,
     pub file: String,
     pub line: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub site_lines: Vec<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<u32>,
+}
+
+impl BlockWindow {
+    /// The lines the block may be made at on the tree read.
+    pub fn sites(&self) -> Vec<u32> {
+        if self.site_lines.is_empty() { vec![self.site_line] } else { self.site_lines.clone() }
+    }
+
+    /// The lines the write may come at on the tree read.
+    pub fn at(&self) -> Vec<u32> {
+        if self.lines.is_empty() { vec![self.line] } else { self.lines.clone() }
+    }
 }
 
 /// One execution of a reproducer, decided by code from the captured output.

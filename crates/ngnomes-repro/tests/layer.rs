@@ -2749,7 +2749,9 @@ fn past_a_block(at: &str, control: &str) -> ngnomes_repro::observe::Plan {
 /// allocation is followed only where the watched function is on its
 /// thread's stack, so the blocks taken after the jump are not followed, and
 /// the second run's overrun is held past the second block followed. The
-/// recovering parser's arena keeps its cursor in its current chunk.
+/// recovering parser's arena keeps its cursor in its current chunk, and its
+/// run is followed to its end: silent, where the function ran again after
+/// the activation the jump left, with nothing watching the arena between.
 #[tokio::test]
 async fn live_a_watched_function_left_by_a_jump_follows_no_later_allocation() {
     use ngnomes_core::domain::{ObservationStatus, RoleKind};
@@ -2763,7 +2765,7 @@ async fn live_a_watched_function_left_by_a_jump_follows_no_later_allocation() {
     let Some(o) = observe_live("recover", &[("src/doc.c", OBS_DOC_C)], &[("pool_alloc", RoleKind::Allocator)], "copy_record", CweFamily::Spatial, OBS_DOC_MAIN).await else { return };
     let build = "cc $NGNOMES_CFLAGS -c src/doc.c -o .ngnomes-repro/doc.o && cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c .ngnomes-repro/doc.o -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
     let (record, status, text) = o.run(build, &past_a_block_in("copy_record", ".ngnomes-repro/repro", "pool->used", Some("pool->data")), ".ngnomes-repro/repro long").await;
-    assert!(!record.matched_expected && status == ObservationStatus::NotHeld, "{text}");
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("copy_record() was entered again after the activation that took block #1 returned"), "{text}");
     o.done().await;
 }
 
@@ -3063,7 +3065,10 @@ int main(int argc, char **argv)
 
 /// The allocator's own stores (a header before each block) land in the free
 /// space past the previous block at every allocation: they are its own, and
-/// do not end the run. An overrun of the twelfth block is held.
+/// do not end the run. An overrun of the twelfth block is held. Each
+/// header lies in the bytes the next call skipped before its block, past
+/// the block before, which watches them as its own padding, two blocks at a
+/// time.
 #[tokio::test]
 async fn live_the_allocators_own_headers_do_not_end_the_run() {
     use ngnomes_core::domain::{ObservationStatus, RoleKind};
@@ -3071,11 +3076,11 @@ async fn live_the_allocators_own_headers_do_not_end_the_run() {
     let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/hdr.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
     let (record, status, text) = o.run(build, &past_a_block("parse_names", ".ngnomes-repro/repro 12 8"), ".ngnomes-repro/repro 12 12").await;
     assert!(record.matched_expected && status == ObservationStatus::Held && text.contains("parse_names() at src/hdr.c:"), "{text}");
-    // Without the overrun: each block's edge was handed out (the next
-    // block's header) while the function ran, so the silence shows nothing
-    // either way.
+    // Without the overrun: the earlier blocks' padding watches gave their
+    // registers to newer ones while the function ran, so the silence shows
+    // nothing either way.
     let (record, status, text) = o.run("", &past_a_block("parse_names", ".ngnomes-repro/repro 12 7"), ".ngnomes-repro/repro 12 8").await;
-    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("the bytes past block #1's edge were handed out while parse_names() ran"), "{text}");
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("block #1's padding watch gave its debug register to a newer one"), "{text}");
     o.done().await;
 }
 
@@ -3830,10 +3835,12 @@ int parse_lines(char **lines, int count)
 /// The arena is reset between records: the cursor's move back ends every
 /// block past it, and the second record's name, handed out where the
 /// first one's was, runs past its block into free space, before its tag is
-/// handed out over those bytes: held. A block the reset took back leaves
-/// its padding to whatever the arena hands out there next: the first
-/// line's block's padding is the second line's own bytes, which it fills
-/// as it should, and the run is silent.
+/// handed out over those bytes: held. A block whose activation of the
+/// function has returned leaves its padding to whatever the arena hands out
+/// there next, the reset being made while nothing watched the cursor: the
+/// first line's block's padding is the second line's own bytes, which it
+/// fills as it should; the run is silent, and its silence shows nothing of
+/// the first line's block.
 #[tokio::test]
 async fn live_an_arena_reset_between_records_frees_what_lay_past_it() {
     use ngnomes_core::domain::{ObservationStatus, RoleKind};
@@ -3845,7 +3852,7 @@ async fn live_an_arena_reset_between_records_frees_what_lay_past_it() {
     let Some(o) = observe_live("padreset", &[("src/lines.c", OBS_PADRESET_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_record", CweFamily::Spatial, OBS_LINES_MAIN).await else { return };
     let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/lines.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
     let (record, status, text) = o.run(build, &past_a_block("parse_record", ".ngnomes-repro/repro abcd abcd"), ".ngnomes-repro/repro abcdefghijkl abcdefghijklmnopqrstuvwxyz012345").await;
-    assert!(!record.matched_expected && status == ObservationStatus::NotHeld, "{text}");
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("parse_record() was entered again after the activation that took block #1 returned"), "{text}");
     o.done().await;
 }
 
@@ -3903,27 +3910,27 @@ int parse_lines(char **lines, int count)
 }
 "#;
 
-/// A hand-out made while the watched function does not run moves the
-/// cursor where nothing watches it: the next entry reads the move, and the
-/// bytes past the block before it were handed out, though that entry takes
-/// no block of its own. A cursor at another address at the next entry is
-/// another chunk, and the free space past the last chunk's block is no
-/// longer watched. Both parsers have no defect, and both runs show nothing
-/// either way; an overrun into the free space is held in either.
+/// While the watched function does not run nothing watches the cursor: a
+/// hand-out made then, or a reset, or another chunk, is not known, so what
+/// was known of a block's edge ends with the activation that took it. A
+/// name block taken once and filled again at each line, a note taken
+/// between the lines; and an arena switched between lines: both parsers
+/// have no defect, and both runs show nothing either way of the first
+/// line's block. An overrun into the free space is held in either.
 #[tokio::test]
 async fn live_hand_outs_between_entries_and_another_chunk_end_what_was_known() {
     use ngnomes_core::domain::{ObservationStatus, RoleKind};
     let Some(o) = observe_live("notes", &[("src/notes.c", OBS_NOTES_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_name", CweFamily::Spatial, OBS_LINES_MAIN).await else { return };
     let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/notes.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
     let (record, status, text) = o.run(build, &past_a_block("parse_name", ".ngnomes-repro/repro abc def"), ".ngnomes-repro/repro abc defg").await;
-    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("the bytes past block #1's edge were handed out while parse_name() ran"), "{text}");
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("parse_name() was entered again after the activation that took block #1 returned"), "{text}");
     let (record, status, text) = o.run("", &past_a_block("parse_name", ".ngnomes-repro/repro abc def"), ".ngnomes-repro/repro abcdefghijkl def").await;
     assert!(record.matched_expected && status == ObservationStatus::Held, "{text}");
     o.done().await;
     let Some(o) = observe_live("chunks", &[("src/chunks.c", OBS_CHUNKS_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_name", CweFamily::Spatial, OBS_LINES_MAIN).await else { return };
     let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/chunks.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
     let (record, status, text) = o.run(build, &past_a_block_in("parse_name", ".ngnomes-repro/repro abc def", "cur->used", Some("cur->data")), ".ngnomes-repro/repro abc defg").await;
-    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("the arena went on in another chunk, and the free space past block #1 was no longer watched"), "{text}");
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("parse_name() was entered again after the activation that took block #1 returned"), "{text}");
     let (record, status, _) = o.run("", &past_a_block_in("parse_name", ".ngnomes-repro/repro abc def", "cur->used", Some("cur->data")), ".ngnomes-repro/repro abc defghijkl").await;
     assert!(record.matched_expected && status == ObservationStatus::Held);
     o.done().await;
@@ -4154,10 +4161,10 @@ async fn live_a_replay_is_silent_only_where_the_write_would_have_been_seen() {
     let taken = "    r->name = pool_alloc(8);\n";
     let staged = OBS_NAME_C.replace(taken, &format!("{taken}    char *tmp = pool_alloc(len + 1);\n    memcpy(tmp, s, len + 1);\n")).replace("r->name[k] = s[k];", "r->name[k] = tmp[k];");
     let after = OBS_NAME_C[..OBS_NAME_C.find(taken).unwrap() + taken.len()].lines().count() as u32;
-    let plan = ngnomes_repro::observe::Plan::of(&stored).moved(|_, line| Some(if line > after { line + 2 } else { line }));
+    let plan = ngnomes_repro::observe::Plan::of(&stored).moved(|_, line| vec![if line > after { line + 2 } else { line }]);
     let Some(o) = observe_live("named-staged", &[("src/names.c", &staged)], &[("pool_alloc", RoleKind::Allocator)], "parse", CweFamily::Spatial, OBS_NAME_MAIN).await else { return };
     let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro abcdefghijkl").await;
-    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("ran while block #1's edge could not be decided"), "{text}");
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("ran or stood in progress while block #1's edge could not be decided"), "{text}");
     o.done().await;
 }
 
@@ -4205,7 +4212,7 @@ async fn live_a_check_put_right_after_the_allocation_leaves_the_block_where_it_w
     let taken = "    char *tag = pool_alloc(8);\n";
     let fixed = OBS_FILL_C.replace(taken, &format!("{taken}    if (len > 8)\n        len = 8;\n"));
     let after = line("pool_alloc(8)");
-    let plan = ngnomes_repro::observe::Plan::of(&stored).moved(|_, line| Some(if line > after { line + 2 } else { line }));
+    let plan = ngnomes_repro::observe::Plan::of(&stored).moved(|_, line| vec![if line > after { line + 2 } else { line }]);
     let Some(o) = observe_live("fill-fixed", &[("src/fill.c", &fixed)], &[("pool_alloc", RoleKind::Allocator)], "take", CweFamily::Spatial, OBS_FILL_MAIN).await else { return };
     let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro abcdefghijkl").await;
     assert!(!record.matched_expected && status == ObservationStatus::NotHeld, "{text}");
@@ -4259,7 +4266,7 @@ async fn live_a_block_handed_straight_to_the_next_call_is_read_where_it_was_made
     let taken = "    char *tag = pool_alloc(8);\n";
     let fixed = OBS_HANDOFF_C.replace(taken, &format!("{taken}    if (len > 8)\n        len = 8;\n"));
     let after = line("pool_alloc(8)");
-    let plan = ngnomes_repro::observe::Plan::of(&stored).moved(|_, line| Some(if line > after { line + 2 } else { line }));
+    let plan = ngnomes_repro::observe::Plan::of(&stored).moved(|_, line| vec![if line > after { line + 2 } else { line }]);
     let Some(o) = observe_live("handoff-fixed", &[("src/handoff.c", &fixed)], &[("pool_alloc", RoleKind::Allocator)], "take", CweFamily::Spatial, OBS_HANDOFF_MAIN).await else { return };
     let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro abcdefghijkl").await;
     assert!(!record.matched_expected && status == ObservationStatus::NotHeld, "{text}");
@@ -5212,4 +5219,1133 @@ async fn candidates_that_do_not_fit_get_no_tool() {
         assert!(!requests.is_empty() && requests.iter().all(|r| !r.tools.iter().any(|t| t.name == "fuzz_reproducer") && system_text(r) == ngnomes_repro::prompts::SYSTEM), "{what}");
         fs::remove_dir_all(&root).ok();
     }
+}
+
+/// A scratch buffer every request's pool starts over: each request makes
+/// its pool afresh over the same bytes, so the second request's pool, at
+/// another address, hands out again what the first one's held. No defect:
+/// each word is copied into a block of its own length, rounded to eight.
+const OBS_SHARED_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char scratch[4096];
+struct pool { char *data; size_t used; };
+__attribute__((noinline)) void *pool_alloc(struct pool *p, size_t n)
+{
+    void *r = p->data + p->used;
+    p->used += (n + 7) & ~(size_t)7;
+    return r;
+}
+__attribute__((noinline)) char *dup_word(struct pool *p, const char *w)
+{
+    size_t n = strlen(w) + 1;
+    char *s = pool_alloc(p, n);
+    memcpy(s, w, n);
+    return s;
+}
+__attribute__((noinline)) int answer(const char *w)
+{
+    struct pool p = { scratch, 0 };
+    char *s = dup_word(&p, w);
+    return (int)strlen(s);
+}
+__attribute__((noinline)) int answer_later(const char *w)
+{
+    volatile char queue[96];
+    queue[0] = w[0];
+    return answer(w) + queue[0] - w[0];
+}
+"#;
+const OBS_SHARED_MAIN: &str = r#"#include <stdio.h>
+int answer(const char *w);
+int answer_later(const char *w);
+int main(int argc, char **argv)
+{
+    int a = answer(argc > 1 ? argv[1] : "abc");
+    int b = answer_later(argc > 2 ? argv[2] : "abc");
+    printf("%d %d\n", a, b);
+    return 0;
+}
+"#;
+/// A string builder over an arena that rounds each block to eight bytes
+/// and grows its last block in place. No defect: every byte `join` writes
+/// lies in memory the arena gave the string.
+const OBS_GROWPAD_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char arena[1 << 16];
+static size_t used;
+static char *last;
+__attribute__((noinline)) void *pool_alloc(size_t n)
+{
+    void *p = arena + used;
+    used += (n + 7) & ~(size_t)7;
+    last = p;
+    return p;
+}
+__attribute__((noinline)) void *pool_grow(void *p, size_t old, size_t n)
+{
+    size_t oldr = (old + 7) & ~(size_t)7, nr = (n + 7) & ~(size_t)7;
+    if (p == last && arena + used == (char *)p + oldr) {
+        used += nr - oldr;
+        return p;
+    }
+    void *q = pool_alloc(n);
+    memcpy(q, p, old);
+    return q;
+}
+__attribute__((noinline)) char *join(const char *const *parts, int count)
+{
+    size_t cap = 5, len = 0;
+    char *s = pool_alloc(cap);
+    s[0] = 0;
+    for (int i = 0; i < count; i++) {
+        size_t n = strlen(parts[i]);
+        if (len + n + 1 > cap) {
+            size_t want = cap;
+            while (len + n + 1 > want)
+                want *= 2;
+            s = pool_grow(s, cap, want);
+            cap = want;
+        }
+        memcpy(s + len, parts[i], n + 1);
+        len += n;
+    }
+    return s;
+}
+"#;
+const OBS_GROWPAD_MAIN: &str = r#"#include <stdio.h>
+char *join(const char *const *parts, int count);
+int main(int argc, char **argv)
+{
+    printf("%s\n", join((const char *const *)(argv + 1), argc - 1));
+    return 0;
+}
+"#;
+/// An arena reset for each line by the caller, which copies the line into
+/// it and splits it there; the split keeps the line's first word in a block
+/// of its own, rounded to sixteen bytes. No defect.
+const OBS_HIDDEN_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char arena[1 << 16];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n)
+{
+    void *p = arena + used;
+    used += (n + 15) & ~(size_t)15;
+    return p;
+}
+__attribute__((noinline)) void pool_reset(void) { used = 0; }
+__attribute__((noinline)) size_t split(char *line, size_t len)
+{
+    size_t words = 1, first = len;
+    for (size_t i = 0; i < len; i++) {
+        if (line[i] == ' ') {
+            line[i] = 0;
+            if (first == len)
+                first = i;
+            words++;
+        }
+    }
+    char *w = pool_alloc(first + 1);
+    memcpy(w, line, first);
+    w[first] = 0;
+    return words;
+}
+struct result { size_t words; };
+size_t split_lines(char **lines, int count)
+{
+    size_t total = 0;
+    for (int i = 0; i < count; i++) {
+        pool_reset();
+        size_t len = strlen(lines[i]);
+        char *copy = pool_alloc(len + 1);
+        memcpy(copy, lines[i], len + 1);
+        size_t words = split(copy, len);
+        struct result *r = pool_alloc(sizeof *r);
+        r->words = words;
+        total += r->words;
+    }
+    return total;
+}
+"#;
+/// Each argument a line, '_' standing for a space.
+const OBS_HIDDEN_MAIN: &str = r#"#include <stdio.h>
+size_t split_lines(char **lines, int count);
+int main(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++)
+        for (char *p = argv[i]; *p; p++)
+            if (*p == '_')
+                *p = ' ';
+    printf("%zu words\n", split_lines(argv + 1, argc - 1));
+    return 0;
+}
+"#;
+/// An arena of 64-byte chunks whose start (`data`) a second way into it
+/// moves to a new chunk while the lexer runs; the arena keeps its chunks.
+/// No defect.
+const OBS_SWITCH_C: &str = r#"#include <stdlib.h>
+#include <string.h>
+struct pool { char *data; size_t used; size_t cap; };
+static char *kept[64];
+static int chunks;
+static char *chunk(struct pool *p)
+{
+    p->data = malloc(p->cap);
+    p->used = 0;
+    if (chunks < 64)
+        kept[chunks++] = p->data;
+    return p->data;
+}
+__attribute__((noinline)) void *pool_alloc(struct pool *p, size_t n)
+{
+    if (!p->data || p->used + n > p->cap)
+        chunk(p);
+    void *r = p->data + p->used;
+    p->used += n;
+    return r;
+}
+struct tok { long kind; long len; };
+__attribute__((noinline)) struct tok *tok_new(struct pool *p)
+{
+    if (!p->data || p->used + sizeof(struct tok) > p->cap)
+        chunk(p);
+    struct tok *t = (struct tok *)(p->data + p->used);
+    p->used += sizeof *t;
+    return t;
+}
+struct ctx { long words; long digits; };
+__attribute__((noinline)) char *lex_word(struct pool *p, struct ctx *c, const char *w)
+{
+    size_t n = strlen(w) + 1;
+    char *s = pool_alloc(p, n);
+    memcpy(s, w, n);
+    if (w[0] >= '0' && w[0] <= '9') {
+        struct tok *t = tok_new(p);
+        t->kind = 1;
+        t->len = (long)n;
+        c->digits++;
+    }
+    c->words++;
+    return s;
+}
+"#;
+/// The context is the arena's second block, then each word.
+const OBS_SWITCH_MAIN: &str = r#"#include <stdio.h>
+#include <string.h>
+struct pool { char *data; size_t used; size_t cap; };
+struct ctx { long words; long digits; };
+void *pool_alloc(struct pool *p, size_t n);
+char *lex_word(struct pool *p, struct ctx *c, const char *w);
+int main(int argc, char **argv)
+{
+    struct pool p = { 0, 0, 64 };
+    char *pad = pool_alloc(&p, 16);
+    memset(pad, 1, 16);
+    struct ctx *c = pool_alloc(&p, sizeof *c);
+    memset(c, 0, sizeof *c);
+    for (int i = 1; i < argc; i++)
+        lex_word(&p, c, argv[i]);
+    printf("%ld words, %ld digits\n", c->words, c->digits);
+    return 0;
+}
+"#;
+/// An arena of two chunks with one fill mark, `cur`, starting in the chunk
+/// at the higher address; a copy of a string, a second way in, goes on in
+/// the lower one when the first cannot hold it. `parse` takes a name of
+/// `want` bytes and a token, then copies `len` bytes of the name in.
+const OBS_LOWER_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char chunk_a[4096];
+static char chunk_b[4096];
+char *cur, *lim;
+static char *next_chunk;
+__attribute__((noinline)) void pool_init(void)
+{
+    char *hi = chunk_a > chunk_b ? chunk_a : chunk_b;
+    char *lo = chunk_a > chunk_b ? chunk_b : chunk_a;
+    cur = hi;
+    lim = hi + sizeof chunk_a;
+    next_chunk = lo;
+}
+static void *take(size_t n)
+{
+    n = (n + 7) & ~(size_t)7;
+    if (cur + n > lim) {
+        cur = next_chunk;
+        lim = next_chunk + sizeof chunk_b;
+    }
+    void *p = cur;
+    cur += n;
+    return p;
+}
+__attribute__((noinline)) void *pool_alloc(size_t n) { return take(n); }
+__attribute__((noinline)) char *pool_strdup(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *p = take(n);
+    memcpy(p, s, n);
+    return p;
+}
+__attribute__((noinline)) void parse(const char *s, size_t want, size_t len, const char *tok)
+{
+    char *name = pool_alloc(want);
+    char *t = pool_strdup(tok);
+    for (size_t k = 0; k < len; k++)
+        name[k] = s[k];
+    (void)t;
+}
+"#;
+/// `repro WANT LEN TOKEN`: the first chunk is filled so that 24 bytes are
+/// left in it.
+const OBS_LOWER_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+extern char *cur, *lim;
+void pool_init(void);
+void *pool_alloc(size_t n);
+void parse(const char *s, size_t want, size_t len, const char *tok);
+int main(int argc, char **argv)
+{
+    size_t want = argc > 1 ? (size_t)atoi(argv[1]) : 8;
+    size_t len = argc > 2 ? (size_t)atoi(argv[2]) : 8;
+    const char *tok = argc > 3 ? argv[3] : "t";
+    pool_init();
+    pool_alloc((size_t)(lim - cur) - 24);
+    parse("abcdefghijklmnopqrstuvwxyz", want, len, tok);
+    printf("%p\n", (void *)cur);
+    return 0;
+}
+"#;
+
+/// What is known of a block's edge ends where the arena may hand those
+/// bytes out unseen, and a defect-free function's own stores there are no
+/// write past it. A pool made afresh over one buffer for each request, at
+/// another address: the second request's word lies over the first's
+/// padding. A padded block grown in place over its padding. An arena the
+/// caller resets for each line between two calls of the watched function,
+/// where the next line's copy reaches as far as the last or farther. Each
+/// silent run then says its silence shows nothing. And a write past a
+/// block after the arena went on in another chunk, by its start moving
+/// under an offset cursor or by its one fill mark going down to a lower
+/// chunk, shows nothing either way: a run it is the whole of is not read as
+/// silence.
+#[tokio::test]
+async fn live_bytes_the_arena_may_have_handed_out_unseen_decide_nothing() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    let Some(o) = observe_live("shared", &[("src/words.c", OBS_SHARED_C)], &[("pool_alloc", RoleKind::Allocator)], "dup_word", CweFamily::Spatial, OBS_SHARED_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/words.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let plan = past_a_block_in("dup_word", ".ngnomes-repro/repro abcdefg abcdefgh", "p->used", Some("p->data"));
+    let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro abcd abcdefgh").await;
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("dup_word() was entered again after the activation that took block #1 returned"), "{text}");
+    o.done().await;
+    let Some(o) = observe_live("growpad", &[("src/sb.c", OBS_GROWPAD_C)], &[("pool_alloc", RoleKind::Allocator)], "join", CweFamily::Spatial, OBS_GROWPAD_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/sb.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("join", ".ngnomes-repro/repro ab cd"), ".ngnomes-repro/repro abcdef ghij").await;
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("the bytes past block #1's edge were handed out while join() ran"), "{text}");
+    o.done().await;
+    let Some(o) = observe_live("hidden", &[("src/lines.c", OBS_HIDDEN_C)], &[("pool_alloc", RoleKind::Allocator)], "split", CweFamily::Spatial, OBS_HIDDEN_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/lines.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let first = format!("ab_cd {}", "a".repeat(19));
+    for second in [format!("{first}_{}", "b".repeat(36)), format!("{first}_bbbbb")] {
+        let (record, status, text) = o.run(build, &past_a_block("split", ".ngnomes-repro/repro ab_cd xy_z"), &format!(".ngnomes-repro/repro {second}")).await;
+        assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("split() was entered again after the activation that took block #1 returned"), "{second}: {text}");
+    }
+    o.done().await;
+    let Some(o) = observe_live("switch", &[("src/lex.c", OBS_SWITCH_C)], &[("pool_alloc", RoleKind::Allocator)], "lex_word", CweFamily::Spatial, OBS_SWITCH_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/lex.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let plan = past_a_block_in("lex_word", ".ngnomes-repro/repro abcdefghijklmnopqrstuv", "p->used", Some("p->data"));
+    let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro 1234567890123456789012").await;
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("the arena went on in another chunk"), "{text}");
+    o.done().await;
+    let Some(o) = observe_live("lower", &[("src/arena.c", OBS_LOWER_C)], &[("pool_alloc", RoleKind::Allocator)], "parse", CweFamily::Spatial, OBS_LOWER_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/arena.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let plan = past_a_block_in("parse", ".ngnomes-repro/repro 8 8 t", "cur", None);
+    // The token cannot fit in the 16 bytes left: it goes on in the lower
+    // chunk, and the name's overrun lands in the higher one's free space.
+    let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro 8 12 abcdefghijklmnopqrstu").await;
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("the arena went on in another chunk"), "{text}");
+    // Where the token fits, the name's overrun is past the token's bytes,
+    // which the arena handed out: not decided.
+    let (record, status, text) = o.run("", &plan, ".ngnomes-repro/repro 8 12 t").await;
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved, "{text}");
+    o.done().await;
+}
+
+/// A name copied with its terminator into eight bytes; another tree takes a
+/// token by a second way into the arena, which moves the cursor itself,
+/// between the name's block and the copy.
+const OBS_WTOK_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char arena[4096];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
+struct tok { long kind; const char *text; };
+__attribute__((noinline)) struct tok *tok_new(void)
+{
+    used = (used + 7) & ~(size_t)7;
+    struct tok *t = (struct tok *)(arena + used);
+    used += sizeof *t;
+    return t;
+}
+__attribute__((noinline)) int parse_name(const char *s)
+{
+    char *name = pool_alloc(8);
+    struct tok *t = 0;
+    size_t n = strlen(s) + 1;
+    memcpy(name, s, n);
+    if (t)
+        t->text = name;
+    return (int)n;
+}
+"#;
+const OBS_WTOK_MAIN: &str = r#"#include <stdio.h>
+int parse_name(const char *s);
+int main(int argc, char **argv)
+{
+    printf("%d\n", parse_name(argc > 1 ? argv[1] : "abc"));
+    return 0;
+}
+"#;
+/// Names copied byte by byte into eight-byte blocks; where `tokens` is set
+/// a token is taken by a second way into the arena once a name's first
+/// byte is copied.
+const OBS_NAMES_TOK_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char arena[1 << 16];
+static size_t used;
+static int tokens = 0;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
+__attribute__((noinline)) void *tok_new(void) { void *t = arena + used; used += 16; return t; }
+__attribute__((noinline)) int parse_names(const char *const *names, int count)
+{
+    for (int i = 0; i < count; i++) {
+        char *b = pool_alloc(8);
+        size_t len = strlen(names[i]);
+        for (size_t k = 0; k <= len; k++) {
+            if (k == 1 && tokens)
+                tok_new();
+            b[k] = names[i][k];
+        }
+    }
+    return count;
+}
+"#;
+/// A name filled by a callee with the length the input gives.
+const OBS_CALLEE_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char arena[4096];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
+__attribute__((noinline)) void fill(char *d, const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *t = (char *)s;
+    memcpy(d, t, n);
+}
+__attribute__((noinline)) int parse_name(const char *s)
+{
+    char *name = pool_alloc(8);
+    fill(name, s);
+    return name[0];
+}
+"#;
+/// `repro COUNT AT LEN`: COUNT names of seven letters, the one at AT (from
+/// zero) of LEN.
+const OBS_NAMES_AT_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+int parse_names(const char *const *names, int count);
+int main(int argc, char **argv)
+{
+    int count = argc > 1 ? atoi(argv[1]) : 1;
+    int at = argc > 2 ? atoi(argv[2]) : 0;
+    int len = argc > 3 ? atoi(argv[3]) : 7;
+    static char buf[64][32];
+    const char *names[64];
+    for (int i = 0; i < count && i < 64; i++) {
+        int n = i == at ? len : 7;
+        for (int k = 0; k < n && k < 31; k++)
+            buf[i][k] = (char)('a' + (i + k) % 26);
+        buf[i][n < 31 ? n : 31] = 0;
+        names[i] = buf[i];
+    }
+    printf("%d names\n", parse_names(names, count));
+    return 0;
+}
+"#;
+/// A name copied into a block of its length, with a separator after it
+/// for names that start with '+'.
+const OBS_SPLIT_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char arena[4096];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
+__attribute__((noinline)) char *copy_name(const char *s)
+{
+    size_t len = strlen(s);
+    char *d = pool_alloc(len);
+    memcpy(d, s, len); if (s[0] == 0x2b) d[len] = (char)0x3b;
+    return d;
+}
+"#;
+const OBS_SPLIT_MAIN: &str = r#"#include <stdio.h>
+char *copy_name(const char *s);
+int main(int argc, char **argv)
+{
+    char *d = copy_name(argc > 1 ? argv[1] : "abc");
+    printf("%c\n", d[0]);
+    return 0;
+}
+"#;
+/// A copy of `m` bytes into a block of `n`.
+const OBS_REWRITE_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char arena[4096] __attribute__((aligned(16)));
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n)
+{
+    void *p = arena + used;
+    used += n;
+    return p;
+}
+__attribute__((noinline)) char *copy(const char *s, size_t n, size_t m)
+{
+    char *d = pool_alloc(n);
+    memcpy(d, s, m);
+    return d;
+}
+"#;
+const OBS_REWRITE_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+char *copy(const char *s, size_t n, size_t m);
+int main(int argc, char **argv)
+{
+    size_t m = argc > 1 ? (size_t)atoi(argv[1]) : 8;
+    char *d = copy("0123456789abcdef", 8, m);
+    printf("%c\n", d[0]);
+    return 0;
+}
+"#;
+
+/// The line where the write came is read wherever what covers its block
+/// comes from. A token the other tree takes by a second way into the arena
+/// between the name's block and the copy, one it takes inside the copy's
+/// loop after the line ran for the block (no stop of the program's own comes
+/// between the token's hand-out and the line's next run), and a scratch
+/// block a callee takes inside the call the window's line makes, before its
+/// copy: the line runs, or stands in progress, while the name's edge is
+/// covered, and the replay shows nothing either way. A fix that bounds the
+/// callee's copy is silent.
+#[tokio::test]
+async fn live_a_replay_reads_the_line_whatever_covers_the_block() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    let Some(o) = observe_live("wtok-scan", &[("src/rec.c", OBS_WTOK_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_name", CweFamily::Spatial, OBS_WTOK_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/rec.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("parse_name", ".ngnomes-repro/repro abcdefg"), ".ngnomes-repro/repro abcdefghijk").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held, "{text}");
+    let stored = record.observation.clone().unwrap();
+    o.done().await;
+    let tokened = OBS_WTOK_C.replace("struct tok *t = 0;", "struct tok *t = tok_new();");
+    assert_ne!(tokened, OBS_WTOK_C);
+    let Some(o) = observe_live("wtok-other", &[("src/rec.c", &tokened)], &[("pool_alloc", RoleKind::Allocator)], "parse_name", CweFamily::Spatial, OBS_WTOK_MAIN).await else { return };
+    let (record, status, text) = o.run(build, &ngnomes_repro::observe::Plan::of(&stored), ".ngnomes-repro/repro abcdefghijk").await;
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("ran or stood in progress while block #1's edge could not be decided"), "{text}");
+    o.done().await;
+    let Some(o) = observe_live("tokloop-scan", &[("src/names.c", OBS_NAMES_TOK_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_names", CweFamily::Spatial, OBS_NAMES_MAIN).await else { return };
+    let names = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/names.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(names, &past_a_block("parse_names", ".ngnomes-repro/repro 7 7"), ".ngnomes-repro/repro 7 12").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held, "{text}");
+    let stored = record.observation.clone().unwrap();
+    o.done().await;
+    let tokened = OBS_NAMES_TOK_C.replace("static int tokens = 0;", "static int tokens = 1;");
+    let Some(o) = observe_live("tokloop-other", &[("src/names.c", &tokened)], &[("pool_alloc", RoleKind::Allocator)], "parse_names", CweFamily::Spatial, OBS_NAMES_MAIN).await else { return };
+    let (record, status, text) = o.run(names, &ngnomes_repro::observe::Plan::of(&stored), ".ngnomes-repro/repro 7 12").await;
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("ran or stood in progress while block #7's edge could not be decided"), "{text}");
+    o.done().await;
+    let Some(o) = observe_live("callee-scan", &[("src/rec.c", OBS_CALLEE_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_name", CweFamily::Spatial, OBS_WTOK_MAIN).await else { return };
+    let (record, status, text) = o.run(build, &past_a_block("parse_name", ".ngnomes-repro/repro abcdefg"), ".ngnomes-repro/repro abcdefghijk").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held && text.contains("fill"), "{text}");
+    let stored = record.observation.clone().unwrap();
+    o.done().await;
+    // The same lines, so the window's lines stand where they did.
+    let scratch = OBS_CALLEE_C.replace("    char *t = (char *)s;\n    memcpy(d, t, n);", "    char *t = pool_alloc(n); memcpy(t, s, n);\n    memcpy(d, s, n + (t == 0));");
+    assert_ne!(scratch, OBS_CALLEE_C);
+    let bounded = OBS_CALLEE_C.replace("memcpy(d, t, n);", "memcpy(d, t, n < 8 ? n : 8);");
+    for (name, tree, held) in [("callee-scratch", &scratch, false), ("callee-bounded", &bounded, true)] {
+        let Some(o) = observe_live(name, &[("src/rec.c", tree)], &[("pool_alloc", RoleKind::Allocator)], "parse_name", CweFamily::Spatial, OBS_WTOK_MAIN).await else { return };
+        let (record, status, text) = o.run(build, &ngnomes_repro::observe::Plan::of(&stored), ".ngnomes-repro/repro abcdefghijk").await;
+        if held {
+            assert!(!record.matched_expected && status == ObservationStatus::NotHeld, "{name}: {text}");
+        } else {
+            assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("ran or stood in progress while block #1's edge could not be decided"), "{name}: {text}");
+        }
+        o.done().await;
+    }
+}
+
+/// A write held at a block whose round the function's loop goes on past:
+/// the long name third of seven, and the four-thousand-five-hundredth
+/// record's copy, past the blocks the record lists in order. Each keeps its
+/// window, and on the tree with the copy bounded the replay is silent: the
+/// line ran with the block's edge watched, and its later runs are the next
+/// blocks'. So for a block taken once and filled again at each call: its
+/// round ends with the activation that took it. A fix that writes the allocation's size on a line of its own
+/// before the call moves the block's site to the second line it wrote, and
+/// one that rewrites the copy's line into several, taking a block between,
+/// leaves the copy on its last: the replay reads each where it stands.
+#[tokio::test]
+async fn live_a_replay_is_read_within_the_blocks_round_and_where_the_fix_put_its_lines() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    let Some(o) = observe_live("names-at", &[("src/names.c", OBS_NAMES_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_names", CweFamily::Spatial, OBS_NAMES_AT_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/names.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("parse_names", ".ngnomes-repro/repro 7 2 7"), ".ngnomes-repro/repro 7 2 12").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held, "{text}");
+    let stored = record.observation.clone().unwrap();
+    assert_eq!(stored.window.as_ref().map(|w| w.block), Some(3), "{text}");
+    o.done().await;
+    let fixed = OBS_NAMES_C.replace("k <= len;", "k <= len && k < 8;");
+    let Some(o) = observe_live("names-at-bounded", &[("src/names.c", &fixed)], &[("pool_alloc", RoleKind::Allocator)], "parse_names", CweFamily::Spatial, OBS_NAMES_AT_MAIN).await else { return };
+    let (record, status, text) = o.run(build, &ngnomes_repro::observe::Plan::of(&stored), ".ngnomes-repro/repro 7 2 12").await;
+    assert!(!record.matched_expected && status == ObservationStatus::NotHeld, "the third block's round ended with the fourth name's block: {text}");
+    o.done().await;
+    let Some(o) = observe_live("records-window", &[("src/recs.c", OBS_RECORDS_C)], &[("pool_alloc", RoleKind::Allocator)], "copy", CweFamily::Spatial, OBS_RECORDS_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/recs.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("copy", ".ngnomes-repro/repro 4500 16"), ".ngnomes-repro/repro 4500 17").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held, "{text}");
+    let stored = record.observation.clone().unwrap();
+    let line = |needle: &str| OBS_RECORDS_C.lines().position(|l| l.contains(needle)).unwrap() as u32 + 1;
+    let w = stored.window.clone().unwrap();
+    assert_eq!((w.block, w.site_line, w.line), (4500, line("char *d = pool_alloc(n);"), line("memcpy(d, s, m);")), "{text}");
+    o.done().await;
+    let fixed = OBS_RECORDS_C.replace("memcpy(d, s, m);", "memcpy(d, s, m < n ? m : n);");
+    let Some(o) = observe_live("records-bounded", &[("src/recs.c", &fixed)], &[("pool_alloc", RoleKind::Allocator)], "copy", CweFamily::Spatial, OBS_RECORDS_MAIN).await else { return };
+    let (record, status, text) = o.run(build, &ngnomes_repro::observe::Plan::of(&stored), ".ngnomes-repro/repro 4500 17").await;
+    assert!(!record.matched_expected && status == ObservationStatus::NotHeld, "{text}");
+    o.done().await;
+    let Some(o) = observe_live("notes-window", &[("src/notes.c", OBS_NOTES_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_name", CweFamily::Spatial, OBS_LINES_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/notes.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("parse_name", ".ngnomes-repro/repro abc def"), ".ngnomes-repro/repro abcdefghijkl def").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held, "{text}");
+    let stored = record.observation.clone().unwrap();
+    o.done().await;
+    let fixed = OBS_NOTES_C.replace("k <= len;", "k <= len && k < 8;");
+    let Some(o) = observe_live("notes-bounded", &[("src/notes.c", &fixed)], &[("pool_alloc", RoleKind::Allocator)], "parse_name", CweFamily::Spatial, OBS_LINES_MAIN).await else { return };
+    let (record, status, text) = o.run(build, &ngnomes_repro::observe::Plan::of(&stored), ".ngnomes-repro/repro abcdefghijkl def").await;
+    assert!(!record.matched_expected && status == ObservationStatus::NotHeld, "the name's round ended with the first call: {text}");
+    o.done().await;
+    let Some(o) = observe_live("split-scan", &[("src/x.c", OBS_SPLIT_C)], &[("pool_alloc", RoleKind::Allocator)], "copy_name", CweFamily::Spatial, OBS_SPLIT_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/x.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("copy_name", ".ngnomes-repro/repro -abcdefg"), ".ngnomes-repro/repro +abcdefg").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held, "{text}");
+    let stored = record.observation.clone().unwrap();
+    o.done().await;
+    let sized = OBS_SPLIT_C.replace("    char *d = pool_alloc(len);\n", "    size_t need = len + 1;\n    char *d = pool_alloc(need);\n");
+    assert_ne!(sized, OBS_SPLIT_C);
+    let site = OBS_SPLIT_C.lines().position(|l| l.contains("pool_alloc(len)")).unwrap() as u32 + 1;
+    // As the patch's hunks read it: the allocation's line rewritten as two.
+    let plan = ngnomes_repro::observe::Plan::of(&stored).moved(|_, l| if l == site { vec![site, site + 1] } else if l > site { vec![l + 1] } else { vec![l] });
+    let Some(o) = observe_live("split-sized", &[("src/x.c", &sized)], &[("pool_alloc", RoleKind::Allocator)], "copy_name", CweFamily::Spatial, OBS_SPLIT_MAIN).await else { return };
+    let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro +abcdefg").await;
+    assert!(!record.matched_expected && status == ObservationStatus::NotHeld, "the block is made on the second line written: {text}");
+    o.done().await;
+    let Some(o) = observe_live("rewrite-scan", &[("src/copy.c", OBS_REWRITE_C)], &[("pool_alloc", RoleKind::Allocator)], "copy", CweFamily::Spatial, OBS_REWRITE_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/copy.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("copy", ".ngnomes-repro/repro 8"), ".ngnomes-repro/repro 12").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held, "{text}");
+    let stored = record.observation.clone().unwrap();
+    o.done().await;
+    let rewritten = OBS_REWRITE_C.replace("    memcpy(d, s, m);\n", "    size_t len = m;\n    char *tag = pool_alloc(8);\n    memset(tag, 0, 8);\n    memcpy(d, s, len);\n");
+    let at = OBS_REWRITE_C.lines().position(|l| l.contains("memcpy(d, s, m);")).unwrap() as u32 + 1;
+    let plan = ngnomes_repro::observe::Plan::of(&stored).moved(|_, l| if l == at { (at..at + 4).collect() } else if l > at { vec![l + 3] } else { vec![l] });
+    let Some(o) = observe_live("rewrite-other", &[("src/copy.c", &rewritten)], &[("pool_alloc", RoleKind::Allocator)], "copy", CweFamily::Spatial, OBS_REWRITE_MAIN).await else { return };
+    let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro 12").await;
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("ran or stood in progress while block #1's edge could not be decided"), "{text}");
+    o.done().await;
+}
+
+/// A static bump arena whose memory is taken on its first call: its cursor
+/// points nowhere at the watched function's entry.
+const OBS_LAZY_C: &str = r#"#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+static struct { char *next; char *end; } arena;
+__attribute__((noinline)) void *pool_alloc(size_t n)
+{
+    if (!arena.next) {
+        arena.next = malloc(1 << 16);
+        arena.end = arena.next + (1 << 16);
+    }
+    void *p = arena.next;
+    arena.next += (n + 15) & ~(size_t)15;
+    return p;
+}
+__attribute__((noinline)) int parse(const char *a, const char *b, char **out)
+{
+    char *x = pool_alloc(12);
+    memcpy(x, a, 12);
+    char *y = pool_alloc(12);
+    size_t len = strlen(b);
+    for (size_t k = 0; k <= len; k++)
+        y[k] = b[k];
+    out[0] = x;
+    out[1] = y;
+    return 0;
+}
+"#;
+const OBS_LAZY_MAIN: &str = r#"#include <stdio.h>
+int parse(const char *a, const char *b, char **out);
+int main(int argc, char **argv)
+{
+    char *out[2];
+    parse("0123456789ab", argc > 1 ? argv[1] : "abcd", out);
+    printf("%c %c\n", out[0][0], out[1][0]);
+    return 0;
+}
+"#;
+/// A pool of a start, a count of bytes used and a size, whose start its
+/// first allocation takes, rounding each block to eight bytes.
+const OBS_GEN_C: &str = r#"#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+struct pool { char *base; size_t used, size; };
+__attribute__((noinline)) void *pool_alloc(struct pool *p, size_t n)
+{
+    size_t r = (n + 7) & ~(size_t)7;
+    if (!p->base) {
+        p->size = 1 << 16;
+        p->base = malloc(p->size);
+        p->used = 0;
+    }
+    if (p->used + r > p->size)
+        return NULL;
+    void *q = p->base + p->used;
+    p->used += r;
+    return q;
+}
+struct item { char *name; char *tag; };
+__attribute__((noinline)) int parse(struct pool *p, const char *s, struct item *it)
+{
+    size_t len = strlen(s);
+    it->name = pool_alloc(p, 8);
+    memcpy(it->name, s, len + 1);
+    it->tag = pool_alloc(p, 4);
+    it->tag[0] = 'T';
+    return 0;
+}
+"#;
+const OBS_GEN_MAIN: &str = r#"#include <stdio.h>
+struct pool { char *base; unsigned long used, size; };
+struct item { char *name; char *tag; };
+int parse(struct pool *p, const char *s, struct item *it);
+int main(int argc, char **argv)
+{
+    static struct pool pool;
+    struct item it;
+    parse(&pool, argc > 1 ? argv[1] : "abcd", &it);
+    printf("%c\n", it.tag[0]);
+    return 0;
+}
+"#;
+
+/// An arena its first allocation makes, while the watched function runs:
+/// a pointer cursor that points nowhere at the entry is followed from the
+/// first hand-out, without a watch at no address, and the second field's
+/// overrun is held with two padded blocks watched; on the tree whose copy
+/// is bounded the replay is silent. An offset cursor whose start is taken
+/// then is read from that start: the name's overrun is held.
+#[tokio::test]
+async fn live_an_arena_made_by_its_first_allocation_is_followed_from_there() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    let Some(o) = observe_live("lazy", &[("src/names.c", OBS_LAZY_C)], &[("pool_alloc", RoleKind::Allocator)], "parse", CweFamily::Spatial, OBS_LAZY_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/names.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let plan = past_a_block_in("parse", ".ngnomes-repro/repro abcdefghijk", "arena.next", None);
+    let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro abcdefghijklmno").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held && !text.contains("could not watch"), "{text}");
+    let stored = record.observation.clone().unwrap();
+    o.done().await;
+    let fixed = OBS_LAZY_C.replace("k <= len;", "k <= len && k < 12;");
+    let Some(o) = observe_live("lazy-bounded", &[("src/names.c", &fixed)], &[("pool_alloc", RoleKind::Allocator)], "parse", CweFamily::Spatial, OBS_LAZY_MAIN).await else { return };
+    let (record, status, text) = o.run(build, &ngnomes_repro::observe::Plan::of(&stored), ".ngnomes-repro/repro abcdefghijklmno").await;
+    assert!(!record.matched_expected && status == ObservationStatus::NotHeld, "{text}");
+    o.done().await;
+    let Some(o) = observe_live("gen", &[("src/parse.c", OBS_GEN_C)], &[("pool_alloc", RoleKind::Allocator)], "parse", CweFamily::Spatial, OBS_GEN_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/parse.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let plan = past_a_block_in("parse", ".ngnomes-repro/repro abcdefg", "p->used", Some("p->base"));
+    let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro abcdefghijkl").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held, "{text}");
+    o.done().await;
+}
+
+/// Comma-separated fields copied into blocks of their own length, rounded
+/// to eight; a field of eight bytes or more is copied with its terminator.
+const OBS_FIELDS_ZERO_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char arena[1 << 16];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n)
+{
+    void *p = arena + used;
+    used += (n + 7) & ~(size_t)7;
+    return p;
+}
+__attribute__((noinline)) int split(const char *s, char **out, int max)
+{
+    int k = 0;
+    while (k < max) {
+        const char *e = strchr(s, ',');
+        size_t n = e ? (size_t)(e - s) : strlen(s);
+        char *f = pool_alloc(n);
+        memcpy(f, s, n >= 8 ? n + 1 : n);
+        out[k++] = f;
+        if (!e)
+            break;
+        s = e + 1;
+    }
+    return k;
+}
+"#;
+const OBS_FIELDS_ZERO_MAIN: &str = r#"#include <stdio.h>
+int split(const char *s, char **out, int max);
+int main(int argc, char **argv)
+{
+    char *out[16];
+    printf("%d fields\n", split(argc > 1 ? argv[1] : "a,b", out, 16));
+    return 0;
+}
+"#;
+/// An arena that aligns each block's start to eight bytes: the bytes
+/// between a block's end and the next block's start are no object's.
+const OBS_ALIGN_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char arena[4096] __attribute__((aligned(16)));
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n)
+{
+    size_t off = (used + 7) & ~(size_t)7;
+    if (off + n > sizeof arena)
+        return NULL;
+    used = off + n;
+    return arena + off;
+}
+struct rec { char *name; char *tag; };
+__attribute__((noinline)) int parse_rec(struct rec *r, const char *in, size_t n)
+{
+    r->name = pool_alloc(n);
+    r->tag = pool_alloc(8);
+    memset(r->tag, 0, 8);
+    size_t len = strlen(in);
+    for (size_t i = 0; i < len; i++)
+        r->name[i] = in[i];
+    return (int)len;
+}
+"#;
+const OBS_ALIGN_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+struct rec { char *name; char *tag; };
+int parse_rec(struct rec *r, const char *in, size_t n);
+int main(int argc, char **argv)
+{
+    struct rec r;
+    size_t n = argc > 1 ? (size_t)atoi(argv[1]) : 5;
+    printf("parsed %d\n", parse_rec(&r, argc > 2 ? argv[2] : "abcde", n));
+    return 0;
+}
+"#;
+/// A value appended where the arena ends with memcpy, as an obstack grows
+/// an object, then a key copied with its terminator into eight bytes.
+const OBS_APPEND_COPY_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char arena[4096];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
+struct rec { char *key; char *value; char *tag; };
+__attribute__((noinline)) void parse(struct rec *r, const char *k, const char *v)
+{
+    size_t kl = strlen(k), vl = strlen(v);
+    r->value = arena + used;
+    memcpy(r->value, v, vl + 1);
+    used += vl + 1;
+    r->key = pool_alloc(8);
+    memcpy(r->key, k, kl + 1);
+    r->tag = pool_alloc(4);
+    r->tag[0] = 'T';
+}
+"#;
+const OBS_APPEND_COPY_MAIN: &str = r#"#include <stdio.h>
+struct rec { char *key; char *value; char *tag; };
+void parse(struct rec *r, const char *k, const char *v);
+int main(int argc, char **argv)
+{
+    struct rec r;
+    parse(&r, argc > 1 ? argv[1] : "key", argc > 2 ? argv[2] : "value");
+    printf("%s=%s %c\n", r.key, r.value, r.tag[0]);
+    return 0;
+}
+"#;
+
+/// A request for no bytes, an empty field, is served at the cursor
+/// without moving it: the cursor is still the arena's, and the long
+/// field's overrun after it is held. An arena that aligns each block's
+/// start leaves bytes before the next block that no object holds, past the
+/// block before: an overrun there, after the next block was handed out, is
+/// held. A value appended in place with the C library's memcpy, whose
+/// fortified copy the compiler inlines, is the function's own append, and
+/// the key's overrun is held against a control that appends too.
+#[tokio::test]
+async fn live_empty_requests_aligned_starts_and_copied_appends_are_read_as_the_arena_hands_out() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    let Some(o) = observe_live("zero", &[("src/fields.c", OBS_FIELDS_ZERO_C)], &[("pool_alloc", RoleKind::Allocator)], "split", CweFamily::Spatial, OBS_FIELDS_ZERO_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/fields.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("split", ".ngnomes-repro/repro ab,,abcdefg,x"), ".ngnomes-repro/repro ab,,abcdefgh,x").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held && !text.contains("without moving the cursor"), "{text}");
+    o.done().await;
+    let Some(o) = observe_live("align", &[("src/rec.c", OBS_ALIGN_C)], &[("pool_alloc", RoleKind::Allocator)], "parse_rec", CweFamily::Spatial, OBS_ALIGN_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/rec.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("parse_rec", ".ngnomes-repro/repro 5 abcde"), ".ngnomes-repro/repro 5 abcdef").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held && text.contains("past the end of the 5-byte block"), "{text}");
+    o.done().await;
+    let Some(o) = observe_live("append-copy", &[("src/intern.c", OBS_APPEND_COPY_C)], &[("pool_alloc", RoleKind::Allocator)], "parse", CweFamily::Spatial, OBS_APPEND_COPY_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/intern.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("parse", ".ngnomes-repro/repro abcd value"), ".ngnomes-repro/repro abcdefghijkl value").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held, "{text}");
+    o.done().await;
+}
+
+/// A name copied into a block of the size the caller gave.
+const OBS_BEFORE_C: &str = r#"#include <stddef.h>
+#include <string.h>
+static char arena[4096] __attribute__((aligned(16)));
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n)
+{
+    if (used + n > sizeof arena)
+        return NULL;
+    void *p = arena + used;
+    used += n;
+    return p;
+}
+__attribute__((noinline)) char *copy_name(const char *in, size_t n)
+{
+    char *name = pool_alloc(n);
+    size_t len = strlen(in);
+    for (size_t i = 0; i < len; i++)
+        name[i] = in[i];
+    return name;
+}
+"#;
+const OBS_BEFORE_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+char *copy_name(const char *in, size_t n);
+int main(int argc, char **argv)
+{
+    size_t n = argc > 1 ? (size_t)atoi(argv[1]) : 5;
+    printf("%p\n", (void *)copy_name(argc > 2 ? argv[2] : "abcde", n));
+    return 0;
+}
+"#;
+/// A store routine without unwind information, as hand-written SIMD
+/// assembly often is, that writes `n` bytes of a name.
+const OBS_NOCFI_C: &str = r#"#include <stddef.h>
+#include <string.h>
+void store_bytes(char *dst, const char *src, size_t n);
+__asm__(
+    ".text\n"
+    ".globl store_bytes\n"
+    ".type store_bytes, @function\n"
+    "store_bytes:\n"
+    "  push %rbx\n"
+    "  sub $0x208, %rsp\n"
+    "  xor %rax, %rax\n"
+    "1:\n"
+    "  cmp %rdx, %rax\n"
+    "  jae 2f\n"
+    "  movb (%rsi,%rax,1), %bl\n"
+    "  movb %bl, (%rdi,%rax,1)\n"
+    "  inc %rax\n"
+    "  jmp 1b\n"
+    "2:\n"
+    "  add $0x208, %rsp\n"
+    "  pop %rbx\n"
+    "  ret\n"
+    ".size store_bytes, .-store_bytes\n");
+struct ctx { char name[8]; int depth; int flags; };
+__attribute__((noinline)) int set_name(struct ctx *c, const char *in)
+{
+    size_t len = strlen(in);
+    store_bytes(c->name, in, len);
+    return (int)len;
+}
+"#;
+const OBS_NOCFI_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+struct ctx { char name[8]; int depth; int flags; };
+int set_name(struct ctx *c, const char *in);
+int main(int argc, char **argv)
+{
+    struct ctx *c = calloc(1, sizeof *c);
+    c->depth = 1;
+    int n = set_name(c, argc > 1 ? argv[1] : "abc");
+    printf("set %d depth %d\n", n, c->depth);
+    free(c);
+    return 0;
+}
+"#;
+
+/// A write before a block's start cannot lie in the free space past every
+/// hand-out: a run whose name runs past its block's end decides nothing of
+/// a write before its start. A write made from code the debugger cannot
+/// unwind (no unwind information) has a stack read to no outermost frame,
+/// and decides nothing either way: the overrun into the next member is not
+/// read as silence.
+#[tokio::test]
+async fn live_what_a_prediction_cannot_place_decides_nothing() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind, StatePrediction, WatchSide, WatchedObject};
+    let Some(o) = observe_live("before", &[("src/name.c", OBS_BEFORE_C)], &[("pool_alloc", RoleKind::Allocator)], "copy_name", CweFamily::Spatial, OBS_BEFORE_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/name.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let mut plan = past_a_block("copy_name", ".ngnomes-repro/repro 5 abcde");
+    if let StatePrediction::WriteOutsideObject { side, .. } = &mut plan.prediction {
+        *side = WatchSide::Before;
+    }
+    let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro 5 abcdef").await;
+    assert!(!record.matched_expected && status != ObservationStatus::Held, "{text}");
+    o.done().await;
+    let Some(o) = observe_live("nocfi", &[("src/dsp.c", OBS_NOCFI_C)], &[], "set_name", CweFamily::Spatial, OBS_NOCFI_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/dsp.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let plan = ngnomes_repro::observe::Plan { prediction: StatePrediction::WriteOutsideObject { at: "set_name".into(), object: WatchedObject::Field { expr: "c->name".into() }, side: WatchSide::After }, control_run: ".ngnomes-repro/repro abcdefgh".into(), window: None, window_gone: None };
+    let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro abcdefghij").await;
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("did not read as far as set_name()"), "{text}");
+    o.done().await;
+}
+
+/// A tag the function takes and then finds where the arena ended, the
+/// block's pointer not kept: the code after the allocator's call is the
+/// next line's.
+const OBS_TAKEN_C: &str = r#"#include <stddef.h>
+static char arena[4096];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
+__attribute__((noinline)) char *take(const char *s, size_t len)
+{
+    pool_alloc(8);
+    char *tag = arena + used - 8;
+    for (size_t i = 0; i < len; i++)
+        tag[i] = s[i];
+    return tag;
+}
+"#;
+
+/// A block is placed at the line of the call that made it, not where the
+/// caller resumes: here the code after the call is the next line's, and a
+/// fix that puts its check between the two lines leaves the block where it
+/// was made, and the replay of the held write is silent.
+#[tokio::test]
+async fn live_a_block_is_placed_at_its_call_not_where_its_caller_resumes() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    let Some(o) = observe_live("taken-scan", &[("src/fill.c", OBS_TAKEN_C)], &[("pool_alloc", RoleKind::Allocator)], "take", CweFamily::Spatial, OBS_FILL_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/fill.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("take", ".ngnomes-repro/repro abcd"), ".ngnomes-repro/repro abcdefghijkl").await;
+    let line = |needle: &str| OBS_TAKEN_C.lines().position(|l| l.contains(needle)).unwrap() as u32 + 1;
+    assert!(record.matched_expected && status == ObservationStatus::Held, "{text}");
+    let stored = record.observation.clone().unwrap();
+    assert_eq!(stored.window.as_ref().map(|w| w.site_line), Some(line("pool_alloc(8);")), "{text}");
+    o.done().await;
+    let taken = "    pool_alloc(8);\n";
+    let fixed = OBS_TAKEN_C.replace(taken, &format!("{taken}    if (len > 8)\n        len = 8;\n"));
+    let after = line("pool_alloc(8);");
+    let plan = ngnomes_repro::observe::Plan::of(&stored).moved(|_, l| vec![if l > after { l + 2 } else { l }]);
+    let Some(o) = observe_live("taken-fixed", &[("src/fill.c", &fixed)], &[("pool_alloc", RoleKind::Allocator)], "take", CweFamily::Spatial, OBS_FILL_MAIN).await else { return };
+    let (record, status, text) = o.run(build, &plan, ".ngnomes-repro/repro abcdefghijkl").await;
+    assert!(!record.matched_expected && status == ObservationStatus::NotHeld, "{text}");
+    o.done().await;
+}
+
+/// Words built in place where the arena ends, each then taken by moving
+/// the cursor past it: no defect.
+const OBS_INTERN_C: &str = r#"#include <stddef.h>
+static char arena[1 << 20];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
+__attribute__((noinline)) int intern_all(const char *const *words, int count, char **out)
+{
+    char *head = pool_alloc(8);
+    head[0] = 'h';
+    for (int i = 0; i < count; i++) {
+        char *p = arena + used;
+        size_t k = 0;
+        for (const char *w = words[i]; *w; w++)
+            p[k++] = *w;
+        p[k++] = 0;
+        used += k;
+        out[i] = p;
+    }
+    return count;
+}
+"#;
+const OBS_INTERN_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+int intern_all(const char *const *words, int count, char **out);
+int main(int argc, char **argv)
+{
+    int n = argc > 1 ? atoi(argv[1]) : 3;
+    const char **words = malloc(sizeof *words * (size_t)n);
+    char **out = malloc(sizeof *out * (size_t)n);
+    static const char *pool[] = { "abc", "bcd", "cde", "def" };
+    for (int i = 0; i < n; i++)
+        words[i] = pool[i % 4];
+    printf("%d words\n", intern_all(words, n, out));
+    free(out);
+    free(words);
+    return 0;
+}
+"#;
+/// An accumulator taken from the arena and summed into at the slot the
+/// caller gives, unchecked, then a second block.
+const OBS_SUM_C: &str = r#"#include <stddef.h>
+static char arena[1 << 16];
+static size_t used;
+__attribute__((noinline)) void *pool_alloc(size_t n) { void *p = arena + used; used += n; return p; }
+struct acc { long total; };
+__attribute__((noinline)) long sum(const unsigned char *s, size_t n, size_t slot)
+{
+    struct acc *a = pool_alloc(sizeof *a);
+    a[0].total = 0;
+    for (size_t i = 0; i < n; i++)
+        a[slot].total += s[i];
+    long *done = pool_alloc(sizeof *done);
+    *done = 1;
+    return a[0].total;
+}
+"#;
+const OBS_SUM_MAIN: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+long sum(const unsigned char *s, size_t n, size_t slot);
+int main(int argc, char **argv)
+{
+    size_t n = argc > 1 ? (size_t)atol(argv[1]) : 10;
+    size_t slot = argc > 2 ? (size_t)atol(argv[2]) : 0;
+    unsigned char *s = malloc(n + 1);
+    for (size_t i = 0; i < n; i++)
+        s[i] = (unsigned char)(1 + i % 255);
+    printf("%ld\n", sum(s, n, slot));
+    free(s);
+    return 0;
+}
+"#;
+
+/// A run the debugger stops following leaves the writes into the free
+/// space it had not yet decided undecided: words built in place, the
+/// debugger's stops running out between a word's bytes and the move that
+/// takes it, decide nothing. A write past a block repeated thousands of
+/// times before the cursor moves is kept once, and held.
+#[tokio::test]
+async fn live_writes_into_the_free_space_are_kept_bounded_and_a_cut_decides_none() {
+    use ngnomes_core::domain::{ObservationStatus, RoleKind};
+    let Some(o) = observe_live("intern", &[("src/intern.c", OBS_INTERN_C)], &[("pool_alloc", RoleKind::Allocator)], "intern_all", CweFamily::Spatial, OBS_INTERN_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/intern.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("intern_all", ".ngnomes-repro/repro 10"), ".ngnomes-repro/repro 12000").await;
+    assert!(!record.matched_expected && status == ObservationStatus::Unobserved && text.contains("too many debugger stops"), "{text}");
+    o.done().await;
+    let Some(o) = observe_live("sum", &[("src/sum.c", OBS_SUM_C)], &[("pool_alloc", RoleKind::Allocator)], "sum", CweFamily::Spatial, OBS_SUM_MAIN).await else { return };
+    let build = "cc $NGNOMES_CFLAGS .ngnomes-repro/repro.c src/sum.c -o .ngnomes-repro/repro $NGNOMES_LDFLAGS";
+    let (record, status, text) = o.run(build, &past_a_block("sum", ".ngnomes-repro/repro 3000 0"), ".ngnomes-repro/repro 3000 1").await;
+    assert!(record.matched_expected && status == ObservationStatus::Held && text.contains("in the arena's free space at its cursor"), "{text}");
+    o.done().await;
 }

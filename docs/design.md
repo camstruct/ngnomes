@@ -653,30 +653,63 @@ campaigns into reproduction.
   decides nothing. Until one does lie there, the cursor is only the
   model's word, and a write into what it calls free space waits for that
   proof: without it, the write decides nothing. Only bytes no object holds are decided: the free space
-  at the cursor, and a block's own padding. A write into the free space
-  is decided when the cursor next moves, since code may write where the
-  arena ends and then hand those bytes out itself (a string built in
-  place): a move the writing function's own activation makes is such an
-  append, and one any other code makes leaves the write undecided. An
-  overrun into a live neighbour (a record into the tag taken just before
-  its items are copied, a marker before a field) is not held: the miss
-  this design prefers.
+  at the cursor, and a block's own padding, which includes the bytes the
+  next call skips before its own block (an aligning arena, a header). A
+  write into the free space is decided when the cursor next moves, since
+  code may write where the arena ends and then hand those bytes out
+  itself (a string built in place): covered by the followed call, the
+  write came first, past the block before it; covered by a hand-out the
+  writing function's own activation makes (code the compiler inlined into
+  it, a fortified copy, among it), it is such an append; covered by any
+  other hand-out, it is undecided; never covered, it is a write into the
+  free space once a block has shown the cursor to be the arena's fill
+  mark. An overrun into a live neighbour (a record into the tag taken just
+  before its items are copied, a marker before a field) is not held: the
+  miss this design prefers.
+- **What is known of an edge ends where the arena may have moved
+  unseen.** A block's padding stays no object's only while nothing hands
+  those bytes out again, and the cursor tells that only while it is
+  watched. Review found three ways a defect-free function's own store was
+  held as a write past an earlier block: a pool made afresh over one
+  buffer for each request (another cursor, the same bytes), a padded block
+  grown in place, and an arena the caller resets for each line, whose next
+  line's copy goes past the old cursor so that the reset hides in a move
+  forward, or ends exactly where it was. So another chunk ends everything
+  known, a hand-out from where a block ended ends that block's padding,
+  and once no thread is inside the function every block's edge is decided
+  as far as there; an offset cursor's start is read again at each move,
+  and a pointer cursor that goes back to a point it was never seen at is
+  read as another chunk, not a reset. The cost is a write past a block an
+  earlier activation took, into its padding, which is not seen, and a
+  silent run of a function entered more than once, which shows nothing
+  either way: a miss, never a false hold.
 - **A replay reads its silence where the write came.** Without the
   neighbours' bytes, a fixed arena's run shows nothing either way, which
   would leave every upstream fix of an arena overrun uncredited. The
   write that held keeps its block, the block's allocation site and the
   line where the watched function stood, and a replay breaks at that
-  line, moved through the fix's hunks, while that block's edge cannot be
-  decided. A fix that bounds the copy runs the line while the edge is
-  watched, and is silent; a patch that takes another block between the
-  block and the copy runs it with the edge covered, and shows nothing
-  either way. An ordinal and a count of allocations alone would read a
-  patch that changes how many blocks come before the written one at
-  another block, and code that reaches the line later at the wrong time.
-  Checked in the measurement image: the seventh of seven byte-filled
-  names, held, and the tree with the copy bounded silent with the window
-  and unobserved without; a tag sized to the input, silent; a name copied
-  through a scratch block taken before the copy, unobserved.
+  line, moved through the fix's hunks (a rewritten line is every line
+  written in its place), within that block's round: from its hand-out
+  until the line has run with the block's edge watched and the function
+  takes its next block from the same site, or leaves. A fix that bounds
+  the copy runs the line while the edge is watched, and is silent,
+  whichever round of a loop the write came in; a patch that takes another
+  block between the block and the copy, by the allocator, by a second way
+  into the arena or inside the call the line makes, runs the line, or
+  stands in it, with the edge covered, and shows nothing either way. The
+  window is read again whenever a block's edge is lost, not only at the
+  program's next stop: a hand-out no followed call makes has no stop of
+  its own before the line runs. An ordinal and a count of allocations
+  alone would read a patch that changes how many blocks come before the
+  written one at another block, and code that reaches the line later at
+  the wrong time. Checked in the measurement image: the seventh of seven
+  byte-filled names and the third, held, and the tree with the copy
+  bounded silent with the window; the 4500th record's block, silent when
+  bounded; a tag sized to the input, and a size put on its own line before
+  the call, silent; a name copied through a scratch block taken before the
+  copy, a token a second way into the arena takes, a scratch block inside
+  the line's call, and a copy's line rewritten around a new block,
+  unobserved.
 - **What only a misuse of the interface reaches is not reproduced.** A
   reproducer is itself a caller, so it can always produce the misuse. Of
   54 libxml2 advisories waiting to be sent, 43 did not survive a reading

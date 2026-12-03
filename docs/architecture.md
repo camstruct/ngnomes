@@ -1039,7 +1039,8 @@ command and never says whether the state is wrong.
 | A write outside an object | spatial, integer, arithmetic | a hardware write watchpoint on the first bytes next to a struct member's edge, with bounds from the debug information; for a block from the project's allocator, on the arena's cursor, the first bytes of the free space at it and the block's own padding, with the size the allocator was asked for | the project's code makes the write while the named function is on the stack, with a frame in the candidate's function, its file or on its path; the bytes are not the writer's to write (below); and a control run on an input that fits reaches the same watch and shows no such write. Bytes the arena's cursor says another object holds are never decided |
 
 Whose bytes they are is decided from the facts. For a struct member, the changed
-bytes must belong to another member, to padding or to memory past the struct; the
+bytes must belong to another member or to padding inside the struct (bytes outside
+it, which the next element of an array may hold, decide nothing); the
 function that stored them never assigns that member, no call on the stack names it
 on its line, and the object was not passed whole to a library call on that line.
 For a block from the project's own allocator, no frame above the watched function
@@ -1085,8 +1086,8 @@ for as long as the watched function ran, a write whose stack the debugger did no
 read as far as the watched function, bytes outside a struct that the next element
 of an array may hold) is recorded as *unobserved*, which is neither a match nor silence. So is a
 triggering run that shows the state while its control does not set it apart (the
-control never reached the watch, ended on a signal, was cut short, shows the same
-state, or could not follow an allocator call in block mode), and a credential
+control never reached the watch, ended on a signal, was cut short, or shows the
+same state), and a credential
 that leaked with no coverage to say whose code sent it: nothing was decided, and
 with a fix in, a replay whose triggering run still shows the state reads as one
 that could not run, never as the state gone. An allocator that handed out no
@@ -1111,52 +1112,80 @@ inlined where its breakpoint caught it, whose return no breakpoint can follow, i
 not, and that thread's next allocation outside the function ends its entries.
 
 Which of an arena's bytes are handed out is read from the arena itself. The
-agent names its cursor, the fill mark every hand-out moves, as the watched
-function reads it at its entry: a pointer to the first free byte, or an offset
-from the arena's start. While the function runs the cursor is watched, and so are
-the first bytes of the free space at it. Every move of the cursor is accounted
-for: by the followed allocator call in progress on that thread; by another
-hand-out (another way into the arena, a block grown in place, an allocator call
-the debugger could not follow); or, moving back, by a reset, which ends every
-block past it. A cursor at another address at the function's next entry is
-another chunk. A followed block must lie where its call moved the cursor: one
+agent names its cursor, the fill mark every hand-out of bytes moves, as the
+watched function reads it at its entry: a pointer to the first free byte, or an
+offset from the arena's start. The arena must exist then: a cursor that cannot be
+read at the entry (reached through a pointer still null, a pool in the function's
+own locals) is not followed, while one that points nowhere yet is followed from the
+first hand-out that makes the arena. While the function runs the cursor is
+watched, and so are the first bytes of the free space at it. Every move of the
+cursor is accounted for: by the followed allocator call in progress on that
+thread; by another hand-out (another way into the arena, a block grown in place,
+an allocator call the debugger could not follow); moving back, by a reset, which
+ends every block past it; or by another chunk. An offset cursor whose start moved
+(read again at each move), a cursor at another address or with another start at
+the function's next entry, and a pointer cursor gone back to a point it was not
+seen at in its chunk, are another chunk, which may be the same bytes handed out
+again: everything known of the last is over. A followed block must lie where its
+call moved the cursor (a request for no bytes may leave it where it was): one
 that does not says the cursor named is not the arena's (or the block came from a
 free list), and the run decides nothing. Only bytes no object holds are decided:
-the arena's free space, and a block's own padding (the bytes the arena's rounding
-leaves after it), which is watched, two blocks at a time. A write into the free
+the arena's free space, and a block's own padding (the bytes its call moved the
+cursor over past it, and the bytes the next call skipped before its own block:
+an arena's alignment of each block's start, a header), which is watched, two
+blocks at a time. A hand-out no followed call made from where a block ended (a
+block grown in place) ends that block's padding, as does a block that lies over
+it. Once no thread is inside the function, nothing watches the cursor until one
+is again, and a reset or a hand-out made then over a block's padding is not
+known: every block's edge is decided as far as there, and a silent run in which
+the function was entered again after shows nothing either way. A write into the free
 space is decided at the cursor's next move. Covered by the followed call, it came
 before those bytes were handed out, past the block before them. Covered by a
-hand-out the same activation of the writing function made, the code wrote where
-the arena ends and then handed those bytes out itself (a string built in place),
-which is no defect. Covered by any other hand-out, it cannot be told from that
-hand-out's own store, and decides nothing. Never covered, it is past the block,
-once a followed block of the same chunk has lain where its call moved the cursor:
-until then the cursor is only what the agent named, and a write in a chunk with no
-such block decides nothing.
+hand-out the same activation of the writing function made (a call the compiler
+inlined, a fortified copy of the C library's among them, is that activation), the
+code wrote where the arena ends and then handed those bytes out itself (a string
+built in place), which is no defect. Covered by any other hand-out, it cannot be
+told from that hand-out's own store, and decides nothing; nor does a write whose
+deciding move never came (another chunk, or a run the script stopped following).
+Never covered, it is past the block, once a followed block of the same chunk has
+lain where its call moved the cursor: until then the cursor is only what the agent
+named, and a write in a chunk with no such block decides nothing. Such writes are
+kept once per writing activation and bytes, a bounded number between two moves of
+the cursor, past which the run decides nothing.
 The bytes another live object holds are never decided: an overrun into a live
 neighbour (a record into the tag taken just before its items are copied) is not
 held, a known limit. The record lists each followed block with its size, its
 call's site, its edge, and until which allocation its edge could be decided and
-why not further. A run's silence is read only where every followed block's edge
-could be decided for as long as the function ran, every allocator call was
-followed and every followed call returned; otherwise it shows nothing either
-way. A write that holds keeps where it came: its block, the block's allocation
-site and the line where the watched function stood at the write. A replay (the
-confirmation, the patch layer, the upstream check) moves those lines through the
-fix's hunks and breaks at that line while that block has been handed out and its
-edge cannot be decided: a stop there under the watched function, the block made at
-another site, a line that cannot be stopped at, or one the fix deleted, and the
-replay's silence says nothing either way; silent with the line run only while the
-edge was watched, the replay is silence. A hit that can decide nothing (no frame
+why not further: the first 2048, and every block a write that decides names. A
+run's silence is read only where every followed block's edge could be decided for
+as long as the function ran, every allocator call was followed and every followed
+call returned; otherwise it shows nothing either way. A write that holds past a
+followed block keeps where it came: its block, the block's allocation site and
+the line where the watched function stood at the write (a write past a hand-out
+no followed call made keeps none, and its replays are read as any run). A replay
+(the confirmation, the patch layer, the upstream check) moves those lines through
+the fix's hunks, a rewritten line to every line written in its place, and breaks
+at them once that block has been handed out, within the block's round: until one
+ran with the block's edge watched, and again whenever that edge cannot be decided,
+until the function takes its next block from the same site or its activation
+leaves after such a run. A stop there with the edge undecidable, an edge lost
+while a thread stands in one of the lines (a block taken inside the call the line
+makes), the block made at none of its site's lines, a line that cannot be stopped
+at, or one the fix deleted, and the replay's silence says nothing either way;
+silent with the line run within the round only while the edge was watched, the
+replay is silence. A hit that can decide nothing (no frame
 of the watched function on its stack, or the allocator's or the release
 function's own store before it: the header an arena writes before each block, a
 free list) is counted apart, and does not end the run. A write whose stack the
 debugger did not read as far as the watched function (a recursion deeper than it
-reads, a frame it cannot read on) decides nothing either way, nor do bytes a write
+reads, a frame it cannot read on, a walk from code without unwind information
+that ends at no outermost frame) decides nothing either way, nor do bytes a write
 changed outside a watched struct, which the next element of an array may hold. An
 allocator or release function the compiler inlined where the breakpoint caught it
 has no return to follow, and is noted. In block mode its move of the cursor is
-another hand-out, and a silent run with one shows nothing either way. In released
+another hand-out, and a silent run with one shows nothing either way (a replay
+with a window reads its silence at the window's lines, where such a move over the
+block is caught). In released
 mode a block such a call handed out cannot be told from a watched one (a released
 block handed out again, whose new owner's use is no use after the release), so a
 hit after the first such call decides nothing, while one before it stands. A
@@ -1852,8 +1881,27 @@ The properties that matter have dedicated tests:
   (an append, and the last record's overrun held), a cursor that is not the
   arena's (unobserved), a block the caller takes and the watched helper overruns
   (unobserved, and held watching the caller), a header before each block (and a
-  run whose blocks' edges were handed out, unobserved), the last of 4500
-  records, a block a worker thread takes, one a coroutine takes, a worker's
+  run whose blocks' padding watches gave way, unobserved), the last of 4500
+  records, bytes the arena may have handed out unseen (a pool made afresh over one
+  buffer for each request, a padded block grown in place, an arena the caller
+  resets between two calls, a chunk an offset cursor's start moves to, a lower
+  chunk a pointer cursor goes back to: each unobserved, none held), a replay
+  whose block a second way into the arena or a scratch block inside the line's
+  call covers (unobserved; the bounded callee silent), a write held in the third
+  round of seven and one past the 4500th block (each silent on the bounded tree
+  with its window), an allocation whose size a fix puts on a line of its own
+  (silent) and a copy's line rewritten with a block taken before the copy
+  (unobserved), an arena its first allocation makes (a pointer cursor that
+  points nowhere at the entry, held with two padded blocks and silent when
+  bounded; an offset cursor whose start is taken then, held), an empty field
+  before an overrun, a gap an aligning arena leaves before the next block and a
+  value appended with the C library's fortified memcpy (each overrun held), a
+  write before a block's start that the free space cannot hold and a store from
+  code without unwind information (neither decided), a block placed at its call
+  where the code after it is the next line's (silent with a check put between),
+  a run whose stops ran out between a word built in place and its hand-out
+  (unobserved) and three thousand writes past a block before the cursor moves
+  (held), a block a worker thread takes, one a coroutine takes, a worker's
   allocation that returns after the watched function did, writes the project
   makes past the block after the watched function returned, an error jump out of
   the watched function, the function inlined at -O1 and returning normally
@@ -1952,7 +2000,7 @@ signals and the verifier do that job today).
 | Fuzzing | Off by default. A campaign stops at its first crash, and the next gets past another function's crash only with a harness or seeds that avoid it. It fits only the families whose defects show as a fault, and only where the input decides the trigger. The facts refuse it only a candidate behind a handle no code of the tree makes; they cannot see a library that opens its own connection behind a handle a harness makes, which two campaigns that never get in withdraw it from. The interface rule fails open where the facts have gaps: a definition a macro stamps out or a generated source the facts lack, a name two definitions share, a tree typedef of a pointer to an outside type (it reads types as written, not through typedefs). The other way, it fails closed where the tree declares a type only where the facts do not read it, in a header generated at build time or a template header the parser does not read whole: the type reads as one only code outside the tree makes, and the interface functions that take a pointer to it are refused (measured: 0.08% of OpenSSL's functions are put out of reach so). A helper library's handle (an allocation library's context) that the tree never allocates for itself counts as one only code outside the tree makes too, though a harness could make it; no such tree has been measured. It is blind to the UndefinedBehaviorSanitizer checks the probe left out, to the C++-only checks, to defects that need an allocation over 256 MB, and to leaks, hangs and states. A build that will not take clang gets no campaigns. The gate places a fault at its function: a fault more than two calls below the candidate (a use after release or a double free the candidate's defect leaves to a later caller, deep in it, among them) and a use after release a family other than the temporal one predicts, faulting in a reader the candidate does not call, are reproduced by a driver, not a campaign. The other way, a fault of the candidate's kind at most two calls below it is taken as the candidate's, though it may be another defect in what the candidate calls. A release the harness asked for is known by the facts' roles: where they give the function the harness called no deallocating role (a tree whose roles were not mined, a destructor they missed), a harness that closes a handle and then uses it reads as the candidate's use after free; where they give it one, a defect of that release (a block another object still holds, freed with its owner) is a driver's to reproduce. clang and gcc can differ beyond the probed checks (optimisation, stack frame sizes, uninitialised memory, state kept between inputs), so an input found at the candidate may not replay. A harness can still misuse the interface or steer inputs with a predicate over public fields; the advisory ships the harness and says a campaign found the input |
 | Reports a reproducer prints | The screen refuses a report's words where a literal, a script or a stringified name spells them. A report a reproducer puts together at run time from pieces it cannot read as one (characters by their codes, words joined by a format) passes it, and the judge reads a report wherever the run printed it, whatever the exit status: code does not check that the report's innermost line ran. The reproducer's source ships with the advisory, and its reader is the check |
 | Writes inside owned memory | Seen only when contiguous with the object's edge and changing the bytes there. Where one function both overruns a member and assigns the neighbouring member, the facts cannot tell the two writes apart and nothing is reported |
-| Arena blocks | A write past a block from the project's allocator is decided only in bytes the arena's cursor says no object holds: the free space at the cursor, and the block's own padding. An overrun into a live neighbour (a record into the tag taken just before its items are copied) is not held, and a silent run in which a block's edge could not be decided while the watched function ran (the bytes past it handed out) shows nothing either way. The arena is read by the cursor the agent names, shown to be the arena's only by a block the allocator hands out while the watched function runs: a write past a block handed out before it ran decides nothing without one, and an arena that moves to another chunk while the function runs, hands blocks out from a free list or from outside itself (a large block from the C library), or fills downward, decides nothing; code that writes into the free space before the arena hands those bytes out (scratch it never hands out, or bytes it writes first and then asks the allocator for) reads as a write past the block before it unless the control does too; and the free space's watch takes up to eight bytes at the cursor, which past the end of a full arena may be another object's. A replay's window names the written block by its ordinal and its allocation site, so a patch that changes how many blocks made at that site come before it is read at another of them. A write more than 48 frames below the watched function decides nothing |
+| Arena blocks | A write past a block from the project's allocator is decided only in bytes the arena's cursor says no object holds: the free space at the cursor, and the block's own padding. An overrun into a live neighbour (a record into the tag taken just before its items are copied) is not held, and a silent run in which a block's edge could not be decided while the watched function ran (the bytes past it handed out) shows nothing either way. What is known of a block's edge lasts while a thread is inside the watched function: a write past a block an earlier activation took, into its padding, is not seen, and a silent run in which the function ran again shows nothing either way. The arena is read by the cursor the agent names, shown to be the arena's only by a block the allocator hands out while the watched function runs: a write past a block handed out before it ran decides nothing without one; an arena that hands blocks out from a free list or from outside itself (a large block from the C library), or fills downward, decides nothing, nor does one whose cursor cannot be read at the function's entry (reached through a pointer still null, a pool in the function's own locals); a block that code other than the named allocator hands out again without moving the cursor (a free list of its own) while the activation that took it still runs, or that grows within its rounding without moving it, reads its new owner's store in its old padding as a write past it unless the control does too; code that writes into the free space before the arena hands those bytes out (scratch it never hands out, or bytes it writes first and then asks the allocator for) reads as a write past the block before it unless the control does too; and the free space's watch takes up to eight bytes at the cursor, which past the end of a full arena may be another object's. A replay's window names the written block by its ordinal and its allocation site, so a patch that changes how many blocks made at that site come before it is read at another of them, and one that moves the write past the block to after that site's next hand-out reads as silence; a write past a hand-out no followed call made keeps no window, and its replays read Unobserved wherever another block's edge was covered while the function ran. Each block costs the cursor's watch a stop, so a run reaches about five thousand blocks of a function entered once for each before the stops allowed run out. A write more than 48 frames below the watched function decides nothing |
 | Releases into a pool | An access after the project's own release is seen only in the first eight bytes of what the prediction points at, and only for a release function that never reaches `free()`. A double release into a pool, an out-of-bounds read inside a pool or a struct, and uninitialised reads (there is no MemorySanitizer variant) have no oracle |
 | Credentials | A credential at an unnamed host is decided on the wire. Code cannot see whether the reproducer switched on an option that is documented to forward credentials; the verifier and the reader of the advisory are the check. Only the credential carriers listed in Layer 4 are recognised |
 | Semantic classes | Path traversal, command or line injection, out-of-bounds pointer formation without a dereference and logic errors are reproduced only as logic candidates, by a driver assertion against a quoted rule. That the assertion states the rule is checked by the patch that must turn it green and by the person who reads the advisory, not by code |
