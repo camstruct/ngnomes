@@ -1,0 +1,21 @@
+# Written for: anyone checking the held-out runs of December 2026 (docs/evaluation.md).
+#
+# SHA-256 of krb5's scored record, its check record, its logs and its scan's
+# records, taken 2026-12-03T20:37:21-05:00 by sha256sum without the files being opened
+# otherwise. The scoreboard in them is read once, after every run is scored;
+# a file that no longer matches its line here was changed after this commit.
+# Paths are relative to the bench's work directory (~/.cache/ngnomes-setbench).
+288d7fdf58e1624f9c7500c183647257466a4f77fba4b69918f9bb276fc7d21e  results/20261203-085725-sets-krb5-964fca1305.json
+2a7de9eef7b4ad38ea5aadf6492b603f9be5f56cc7fe3378b27354837c6342b4  results/20261203-085725-sets-krb5-964fca1305.log
+9d64f78055e9da70c971b8f92b88433cfe6bba92b06506ee84a1e72fb41f5059  results/20261203-085725-sets-krb5-964fca1305.manifest.json
+91def05c452908fc770d681648f1d2bc8903155f9ce965ba3297cd3f5242e5c5  results/20261203-085725-sets-krb5-964fca1305.queue.jsonl
+014ac335b7bd49f7fa12e78f4cb7b918db6eb86c61ded9e90fabae5d6473c749  results/20261203-085725-sets-krb5-964fca1305.report.json
+5b2da4093a10d6c2f41940d14ab945cf4ec7e05b9a48ef23912a5c4ef849fe51  results/74cc5a55-73d9-412f-ae30-c1f910c94866.upstream.json
+fd6bd226e6cbbb7100ed1ec62f2c19df807d553b60850c164217b15525be8f1e  results/heldout-step1-20261203-085725.log
+1ea8e8e6e20b49331b001b06a7ee689865fc8f641074f0656e364ae645fdcddf  results/krb5-964fca1305.fixes.json
+435bee17e9ed1daf2dc850b294492fef505526baa5b0f6f542dd7641e9ad1db8  data/scans/74cc5a55-73d9-412f-ae30-c1f910c94866/run.json
+bc8289eda052ae5c214688fab9882bb8469d63553f6bb00a573cb0f3d1506eec  data/scans/74cc5a55-73d9-412f-ae30-c1f910c94866/candidates.jsonl
+22304881363b03a2c0191dd0e51fa9272e66980eaa493f97069e0943def4be0e  data/scans/74cc5a55-73d9-412f-ae30-c1f910c94866/clusters.jsonl
+2ef7a7b961a9efb2eafbc5077beb0bdf2c78baa1c11f02a2cfb4251907a7e782  data/scans/74cc5a55-73d9-412f-ae30-c1f910c94866/reproducers.jsonl
+96bb12835434064f3c9ba47b4f455b03fc92af6facb3a248b24651128c4c4fe5  data/scans/74cc5a55-73d9-412f-ae30-c1f910c94866/events.jsonl
+b84bbf3956233e9444b819a8d1fdf50197da15daaadbb14d2117b51655c2695c  data/scans/74cc5a55-73d9-412f-ae30-c1f910c94866/artifacts.jsonl

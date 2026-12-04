@@ -1,0 +1,22 @@
+--- config.toml.before-capstone
++++ config.toml
+@@ -38,8 +38,8 @@
+ [pipeline.budgets]               # seconds
+ build = 3600
+ relationships = 10800
+-discovery = 21600
+-reproduction = 21600
++discovery = 0                    # was 21600; no limit for the held-out capstone runs of December 2026 (docs/evaluation.md)
++reproduction = 0                 # was 21600; no limit for the held-out capstone runs of December 2026 (docs/evaluation.md)
+ patching = 21600
+ reporting = 1800
+ 
+@@ -57,7 +57,7 @@
+ min_score_to_verify = 0.15
+ max_points_verified = 5000       # a ceiling only (was 300): on curl and libxml2 a fixed 300 left nine
+                                  # functions in ten that drew a point without one verification
+-verify_token_budget = 150000000  # what verification may spend; with the pipeline guard above, the lower binds
++verify_token_budget = 0          # was 150000000; no limit for the held-out capstone runs of December 2026 (docs/evaluation.md); what verification may spend; with the pipeline guard above, the lower binds
+ verify_min_yield = 0.08          # verification ends when under 8% of the last 40 verdicts found a defect
+ verify_yield_window = 40
+ triage = true                    # one main-tier call per function re-ranks its points before any verifier

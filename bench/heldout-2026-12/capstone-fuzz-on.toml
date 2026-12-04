@@ -1,0 +1,18 @@
+# Written for: the staged repeats of the held-out runs of December 2026
+# (docs/evaluation.md, "Pre-registered: the held-out runs of December 2026").
+# The two arms' files differ only in reproduction.fuzz.enabled. The tiers
+# name the ids the provider's aliases answered as on 3 December, and the
+# provider is named here because the binary reads it only from its
+# configuration. Do not change this file while the staged runs are made.
+[llm]
+provider = "claude-code"
+
+[llm.tiers]
+cheap = "claude-sonnet-5-5"
+main = "claude-sonnet-5-5"
+strong = "claude-opus-5-5"
+
+[reproduction]
+
+[reproduction.fuzz]
+enabled = true
