@@ -1354,9 +1354,11 @@ what they show does not change it. Its commit is the evidence of that.
 It was amended on 3 December: before any run, for the cap and the
 staged runs' models; after krb5's run had started, before any of its
 results or any staged run, to take the staged arms' repeats in turn
-rather than in two blocks; and four times while krb5's run went on,
-before any of its scores was read, to lift the limits that cut
-capstone's runs short and to add a secondary analysis of krb5
+rather than in two blocks; four times while krb5's run went on, before
+any of its scores was read, to lift the limits that cut capstone's runs
+short and to add a secondary analysis of krb5; and once after krb5's
+run had ended, while capstone's base scan ran and before any score of
+either was read, to lift the cap on clusters for the staged runs
 ([below](#capstones-limits)).
 
 ### The code
@@ -1374,7 +1376,8 @@ capstone's runs short and to add a secondary analysis of krb5
   run starts through `measured.py gate` without `--unreviewed`.
 - The models and settings are those the configuration names
   (`--print-config`): reproduction by `claude-fable-5-2`, at most 60
-  clusters, refused clusters not made again (`retry_refused` off), a cap
+  clusters (none in the staged runs, [below](#capstones-limits)),
+  refused clusters not made again (`retry_refused` off), a cap
   of 300 M fresh tokens a scan, raised from 150 M before these runs so
   that none has to change its configuration midway. Each run's manifest
   records them, and the models its calls named. The user's configuration
@@ -1432,18 +1435,35 @@ limit that cuts the run short. Discovery still ends by its own rules:
 the queue running out, the yield floor, the ceiling of 5,000 verdicts,
 each agent's steps.
 
-Reproduction's time limit (24 hours: the layer's deadline is four times
-`pipeline.budgets.reproduction`, which is six hours) is lifted too, for
-capstone's base scan and the staged runs, for the same reason, and because a staged repeat that runs out of time before
-trying every cluster is not scored, and the fuzzing arm is the slower.
-A campaign keeps its own limits, per campaign and per cluster, which
-read the layer's time only where it has one; the token cap per cluster
-stays, in both arms.
+Reproduction's time limit (24 hours: the layer's deadline is four
+times `pipeline.budgets.reproduction`, which is six hours) is lifted
+too, for capstone's base scan and the staged runs, for the same reason,
+and because a staged repeat that runs out of time before trying every
+cluster is not scored, and the fuzzing arm is the slower. A campaign
+keeps its own limits, per campaign and per cluster, which read the
+layer's time only where it has one; the token cap per cluster stays, in
+both arms.
 
-The three values are written into the user's configuration between the
-two runs, so that no run's configuration changes while it runs; the
-staged runs read the same file. The cap of 300 M fresh tokens a scan
-stays, as a guard.
+krb5's reproduction met another limit, the cap of 60 clusters a run
+(`reproduction.max_clusters`): of the 103 clusters it made of the
+candidates its scoreboard can credit it tried the first 60, in their
+order, and left 43, while its time did not bind (3 h 42 min of 24 h).
+That was read from the scan's summary, before any of its scores.
+Capstone's base scan keeps the cap, as krb5's did, so that no run's
+configuration changes while it runs and the two base scans are made
+alike. The staged runs have none: `reproduction.max_clusters` is 10,000
+for them (0 is read as one cluster), read by both arms. Every repeat
+then tries every cluster it makes, rather than a first 60 that the
+model's grouping draws anew in each repeat, and the four repeats without
+fuzzing are capstone's reproduction without the cap.
+
+The three limits are written into the user's configuration between
+krb5's run and capstone's, and the cap on clusters between capstone's
+base scan, scoring included, and the first staged run, each by code
+that reads the configuration back through the pinned scanner and
+refuses while a run goes on, so that no run's configuration changes
+while it runs; the staged runs read the same file. The cap of 300 M
+fresh tokens a scan stays, as a guard.
 
 Before this, the amendment raised discovery's two limits only if
 krb5's scoreboard left a known defect at "not verified", then to 16
@@ -1456,10 +1476,11 @@ count.
 ### krb5 without the limits, a secondary analysis
 
 Once every run above is scored and reported, a copy of krb5's scan is
-carried on under capstone's settings: its verification finished, with
-the passes the limits kept from running, reproduction of what that adds
-and of any cluster the reproduction limit left, then the upstream check
-and the scoreboard, with the same binaries and measurement code. It is
+carried on under the staged runs' settings, with no limit of time, no
+verification budget and no cap on clusters: its verification finished,
+with the passes the limits kept from running, reproduction of what that
+adds and of the 43 clusters the cap left, then the upstream check and
+the scoreboard, with the same binaries and measurement code. It is
 reported beside krb5's result, as what the limits cost in known defects
 reached and in tokens. krb5's registered result is the one made under
 the limits, and the copy changes none of it.
@@ -1475,8 +1496,9 @@ the limits, and the copy changes none of it.
   given of all known defects and of those the build compiles. It is the
   first measurement on a held-out project since the reproduction changes
   made on libXi, and nothing is compared with it. Its verification
-  stopped before its queue was done: the points it left without a
-  verdict, and the known defects among them, are read too.
+  stopped before its queue was done, and its reproduction tried 60 of
+  its 103 clusters: the points it left without a verdict, the clusters
+  it left untried, and the known defects among them, are read too.
 - **capstone:** the base scan read as krb5's is. Per arm of the staged
   runs the clusters reproduced, the known defects silenced, the fresh
   tokens and the clusters reproduced per million fresh tokens, each with
