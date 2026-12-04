@@ -1,0 +1,5 @@
+# Written for: anyone checking the held-out runs of December 2026 (docs/evaluation.md).
+# The blind readers' code as committed before the first staged run. Tried on a
+# development scan only (libXi, e260f49d, on 4 December: 20 drawn of 40 matched
+# records, 6 promoted apart; two records read by both readers).
+ce4b276353be9b0a09a17183842979bd4b4a2b0ff01335aea9c4b5387b76f372  readers.py

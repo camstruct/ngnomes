@@ -21,5 +21,5 @@ version.
 | `heldout-step2.sh` | Step 2's driver: the eight repeats in the order off, on, on, off, off, on, on, off, each with its own log, a repeat made again only after a stop the registration names, and the checks it makes before and after each. Run it from the repository: `sh bench/heldout-2026-12/heldout-step2.sh BASE_SCAN_DIR [--yes] [--from SLOT [--again]]`. |
 | `staged_check.py` | Those checks: the arms' settings and their digest, that no other run goes on, step 2's spend against its ceiling, that a fuzzing-on repeat set fuzzing up, that a record would be compared, and how a stopped repeat stopped. None prints a result. |
 | `capstone-fuzz-off.toml`, `capstone-fuzz-on.toml` | The staged arms' configurations: no scan cap, an unbounded hold, 60 clusters with 2.5 M fresh tokens a cluster a tier, no reproduction deadline; they differ only in `reproduction.fuzz.enabled`. |
-| `readers.py` | The blind readers' procedure, committed before the first staged run. |
+| `readers.py`, `readers.sha256` | The blind readers' procedure (its models, its prompt, its draw and how verdicts combine), committed before the first staged run with its SHA-256, and tried on a development scan only. |
 | `staged_clusters.py` | Written for the seventh amendment's lift of the cap on clusters, withdrawn by the eighth before any staged run; never run. |
