@@ -132,6 +132,26 @@ fn wrong_signal_words(r: Option<&Reproducer>) -> Vec<&'static str> {
     all.iter().filter(|(k, _)| *k != kind.as_str() && !(overflow && k.contains("overflow") && !k.contains("integer"))).map(|(_, w)| *w).collect()
 }
 
+/// The patch an advisory ships: only one the patch layer accepted. A patch
+/// that failed validation may not even compile, and a maintainer who is
+/// handed it reads it as a proposed fix, so it is named in the
+/// Remediation section with why it was not accepted and nothing of it is
+/// shipped: no `fix.patch`, no `tests/`, no validation log.
+pub fn shipped_patch(p: Option<&Patch>) -> Option<&Patch> {
+    p.filter(|p| p.validation.is_accepted())
+}
+
+/// The patch as `report.json` records it: whole when it is shipped, and
+/// without its diff and rationale when it is not.
+pub fn recorded_patch(p: &Patch) -> Patch {
+    let mut p = p.clone();
+    if !p.validation.is_accepted() {
+        p.diff.clear();
+        p.rationale.clear();
+    }
+    p
+}
+
 fn write_dir(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let path = dir.join(name);
     if let Some(p) = path.parent() {
@@ -194,7 +214,15 @@ impl Layer for ReportLayer {
             let p = patches.iter().filter(|p| p.cluster == Some(cl.id)).max_by_key(|p| (p.validation.is_accepted(), p.created_at)).cloned();
             reportable.insert(cl.id);
             if let Some(prior) = stored.iter().find(|s| s.cluster == Some(cl.id)) {
-                let same_patch = prior.patch == p.as_ref().map(|p| p.id) && p.as_ref().map(|p| p.diff.is_empty() || std::fs::read_to_string(data_dir.join(&prior.directory).join("fix.patch")).map(|d| d == p.diff).unwrap_or(false)).unwrap_or(true);
+                // The directory holds the shipped patch and nothing else: a
+                // `fix.patch` an earlier version wrote for a patch that was
+                // not accepted is taken out by writing the report again.
+                let on_disk = std::fs::read_to_string(data_dir.join(&prior.directory).join("fix.patch")).ok();
+                let same_patch = prior.patch == p.as_ref().map(|p| p.id)
+                    && match shipped_patch(p.as_ref()) {
+                        Some(p) => p.diff.is_empty() || on_disk.as_deref() == Some(p.diff.as_str()),
+                        None => on_disk.is_none(),
+                    };
                 if prior.reproducer == Some(r.id) && same_patch {
                     continue;
                 }
@@ -503,7 +531,7 @@ impl Layer for ReportLayer {
                     write_dir(&dir.join("reproducer"), name, bytes)?;
                 }
             }
-            if let Some(p) = &p {
+            if let Some(p) = shipped_patch(p.as_ref()) {
                 write_dir(&dir, "fix.patch", p.diff.as_bytes())?;
                 for id in &p.artifacts {
                     if artifacts_meta.get(id).map(|k| k == "validation-log").unwrap_or(false) {
@@ -546,7 +574,7 @@ impl Layer for ReportLayer {
             let sanitized_build = profile.as_ref().map(|pr| sanitized_build_commands(pr, &r.sanitizer)).unwrap_or_default();
             let md = markdown::report_markdown(&markdown::Facts { report: &rep, candidate: &c, reproducer: Some(&r), patch: p.as_ref(), operator: &credit, disclosure_days: cfg.disclosure_days, sanitized_build, cluster_members: cl.members.len(), guidance, project_rules: &report_rules, fuzz_input });
             write_dir(&dir, "REPORT.md", md.as_bytes())?;
-            let record_json = serde_json::json!({ "report": &rep, "candidate": &c, "cluster": &cl, "reproducer": &r, "patch": &p });
+            let record_json = serde_json::json!({ "report": &rep, "candidate": &c, "cluster": &cl, "reproducer": &r, "patch": p.as_ref().map(recorded_patch) });
             write_dir(&dir, "report.json", serde_json::to_string_pretty(&record_json)?.as_bytes())?;
             ctx.finding("report", rep.id, format!("{} {} [{}] {}", rep.identifier, severity::label(rep.severity), severity::evidence_label(rep.evidence_level), rep.title));
             // Stored as soon as it is written, in identifier order.

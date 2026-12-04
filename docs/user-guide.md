@@ -568,7 +568,7 @@ build again.
 | `scans/<id>/artifacts/` | content-addressed evidence: prompts, responses, command outputs, reproducer sources, coverage, diffs (gzip where large; secrets redacted) |
 | `reports/<scan>/INDEX.md` | the overview: vulnerabilities, bugs, unverified candidates, clusters the provider's safeguards refused to reproduce, and what was set aside on purpose (documented behaviour, with the signal where a reproduction showed it, since it never gets an advisory; misuse of the interface) |
 | `reports/<scan>/findings.sarif` | one result per report, for tooling |
-| `reports/<scan>/ngnomes-<scan8>-<n>-<function>/` | `REPORT.md`, `report.json`, `fix.patch`, `reproducer/`, `tests/`, `evidence/` |
+| `reports/<scan>/ngnomes-<scan8>-<n>-<function>/` | `REPORT.md`, `report.json`, `reproducer/`, `evidence/`, and `fix.patch` and `tests/` when the patch was accepted |
 | `scans/<id>/reproducers.jsonl` `fuzz[]` | with fuzzing on, every campaign a cluster ran: its harness, build, bounds and seed, executions and coverage, how far it got in the candidate's function, how it ended, and what it found (without the input's bytes unless it was replayed; where no sanitizer reported, the frames of libFuzzer's own stack). A run that replays a campaign's input names it in `campaign`, and `capped_allocation` holds a request its allocation cap refused, which makes the record one that injects an allocation failure; the record's `tokens` and `wall_secs` say what the cluster cost, and the layer's summary what fuzzing's setup cost |
 | `profiles/` | validated build profiles with their snapshot image tags |
 | `cache/` | caches shared by scans: briefings, function units, conventions, fix patterns, rules |

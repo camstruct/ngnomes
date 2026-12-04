@@ -1558,6 +1558,11 @@ screen.
 **Reads** the candidate, cluster, reproducer and patch records and the project
 guidelines. **Writes** a report directory per finding (`REPORT.md`, `report.json`,
 `fix.patch`, `reproducer/`, `tests/`, `evidence/`), `INDEX.md` and `findings.sarif`.
+`fix.patch`, `tests/` and the validation log are written only for a patch the patch
+layer accepted. One that was not is named in the Remediation section with why, and
+`report.json` records it without its diff and rationale (`shipped_patch`,
+`recorded_patch`); a report whose directory still holds such a `fix.patch` is
+written again.
 
 **Vulnerability or bug** is the first thing a maintainer decides about a report, so
 code decides it from the records and the report says it on its first line. A report

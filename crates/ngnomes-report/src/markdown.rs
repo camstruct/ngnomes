@@ -201,7 +201,9 @@ pub fn report_markdown(f: &Facts) -> String {
                 s.push_str(&format!("With this defect fixed, the reproducer ran on and raised a further signal in code the patch does not touch; it is recorded as a separate candidate and is not part of this report: {}.\n\n", p.validation.further_signals.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join("; ")));
             }
         }
-        Some(p) => s.push_str(&format!("A patch was attempted but not accepted ({}); `fix.patch` is included for reference only.\n\n", p.why_not_accepted())),
+        // Not shipped (`crate::shipped_patch`): a patch that failed
+        // validation is no fix to hand a maintainer.
+        Some(p) => s.push_str(&format!("A patch was attempted but did not pass validation ({}), so none is included.\n\n", p.why_not_accepted())),
         None => s.push_str("No patch was produced.\n\n"),
     }
     if !r.duplicates.is_empty() {
@@ -234,10 +236,11 @@ pub fn report_markdown(f: &Facts) -> String {
     if f.reproducer.is_some_and(|rep| rep.found_by_campaign()) {
         s.push_str("- `reproducer/` also holds the fuzz harness, `ngnomes_replay.c` and the input the campaign found, as the hex file the replay reads and as raw bytes\n");
     }
-    if f.patch.is_some() {
+    let shipped = crate::shipped_patch(f.patch).is_some();
+    if shipped {
         s.push_str("- `fix.patch`, `tests/` — the patch and the regression test\n");
     }
-    s.push_str("- `evidence/` — sanitizer report, run log, validation log\n");
+    s.push_str(if shipped { "- `evidence/` — sanitizer report, run log, validation log\n" } else { "- `evidence/` — sanitizer report, run log\n" });
     if !r.screen_notes.is_empty() {
         s.push_str(&format!("\n_Facts screen notes: {}_\n", r.screen_notes.join("; ")));
     }

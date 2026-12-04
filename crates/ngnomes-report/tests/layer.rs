@@ -296,6 +296,51 @@ async fn without_a_model_the_description_is_generated_by_code() {
     fs::remove_dir_all(&data).ok();
 }
 
+/// A patch that failed validation is named with why, and nothing of it is
+/// shipped: no `fix.patch`, no `tests/`, no validation log, no diff in
+/// `report.json`. A report an earlier version wrote with such a
+/// `fix.patch` is written again without it.
+#[tokio::test]
+async fn a_patch_that_was_not_accepted_is_not_shipped() {
+    let root = fixture();
+    let store = Arc::new(MemoryStore::new());
+    let mut cfg = Config::default();
+    let data = std::env::temp_dir().join(format!("ngnomes-report-data-{}", Uuid::new_v4()));
+    cfg.data_dir = Some(data.clone());
+    let c = ctx(&root, store.clone(), Arc::new(UnavailableProvider::new("no key")), cfg);
+    let (_, cluster) = seed(&store, c.scan);
+    let mut p = store.patches(c.scan).unwrap().into_iter().find(|p| p.cluster == Some(cluster)).unwrap();
+    p.validation.compiles = false;
+    assert!(!p.validation.is_accepted());
+    store.replace_patch(c.scan, p.clone()).unwrap();
+
+    assert!(ReportLayer::new().run(&c).await.unwrap().summary.starts_with("1 report(s) written"));
+    let r = store.reports(c.scan).unwrap().remove(0);
+    let dir = data.join(&r.directory);
+    for gone in ["fix.patch", "tests", "evidence/validation-log.txt"] {
+        assert!(!dir.join(gone).exists(), "{gone} shipped for a patch that was not accepted");
+    }
+    let md = fs::read_to_string(dir.join("REPORT.md")).unwrap();
+    assert!(md.contains("A patch was attempted but did not pass validation (") && md.contains("so none is included"), "{md}");
+    assert!(!md.contains("fix.patch"), "{md}");
+    let rj: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(rj["patch"]["id"], json!(p.id));
+    assert_eq!((rj["patch"]["diff"].as_str(), rj["patch"]["rationale"].as_str()), (Some(""), Some("")));
+    assert_eq!(rj["patch"]["validation"]["compiles"], json!(false));
+    assert_eq!(r.patch, Some(p.id));
+    assert!(ReportLayer::new().run(&c).await.unwrap().summary.starts_with("0 report(s) written"));
+
+    // As an earlier version left it: the attempt shipped beside the report.
+    fs::write(dir.join("fix.patch"), &p.diff).unwrap();
+    assert!(ReportLayer::new().run(&c).await.unwrap().summary.starts_with("1 report(s) written"));
+    let again = store.reports(c.scan).unwrap().remove(0);
+    assert_eq!(again.identifier, r.identifier);
+    assert!(!data.join(&again.directory).join("fix.patch").exists());
+    assert!(ReportLayer::new().run(&c).await.unwrap().summary.starts_with("0 report(s) written"));
+    fs::remove_dir_all(&root).ok();
+    fs::remove_dir_all(&data).ok();
+}
+
 /// A hang's matched run keeps the stacks the harness's debugger took, no
 /// sanitizer's report: they are evidence of their own (`hang-stacks.txt`),
 /// which the advisory names, and a report another run of the session kept

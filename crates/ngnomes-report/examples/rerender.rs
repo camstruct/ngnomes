@@ -1,6 +1,6 @@
 //! Re-render the files of stored reports from their `report.json`, without
-//! model calls: REPORT.md, fix.patch, the reproducer headers and the
-//! evidence paths. Use it
+//! model calls: REPORT.md, fix.patch (an accepted patch's only), the
+//! reproducer headers and the evidence paths. Use it
 //! after a change to the report layout, or to a credit, on reports a scan
 //! already wrote.
 //!
@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             rec.reproducer.allocation_failure_injected = ngnomes_report::injection_of(&rec.reproducer, &texts);
         }
         rec.report.severity = ngnomes_report::severity::compute(&rec.candidate, Some(&rec.reproducer));
-        std::fs::write(dir.join("report.json"), serde_json::to_vec_pretty(&serde_json::json!({ "report": &rec.report, "candidate": &rec.candidate, "cluster": &rec.cluster, "reproducer": &rec.reproducer, "patch": &rec.patch }))?)?;
+        std::fs::write(dir.join("report.json"), serde_json::to_vec_pretty(&serde_json::json!({ "report": &rec.report, "candidate": &rec.candidate, "cluster": &rec.cluster, "reproducer": &rec.reproducer, "patch": rec.patch.as_ref().map(ngnomes_report::recorded_patch) }))?)?;
         let operator = credit.clone().unwrap_or_else(|| "operator".into());
         let sanitized_build = sanitized_build_commands(&profile, &rec.reproducer.sanitizer);
         let md = report_markdown(&Facts {
@@ -70,8 +70,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fuzz_input: ngnomes_report::replayed_input(&rec.reproducer).map(|hex| ngnomes_report::bin_name(&hex)).and_then(|bin| std::fs::metadata(dir.join("reproducer").join(&bin)).ok().map(|m| (bin, m.len() as usize))),
         });
         std::fs::write(dir.join("REPORT.md"), md)?;
-        if let Some(p) = &rec.patch {
-            std::fs::write(dir.join("fix.patch"), &p.diff)?;
+        // Only an accepted patch is shipped (`shipped_patch`); what an earlier
+        // version wrote for one that was not is taken out.
+        match ngnomes_report::shipped_patch(rec.patch.as_ref()) {
+            Some(p) => std::fs::write(dir.join("fix.patch"), &p.diff)?,
+            None => {
+                for gone in ["fix.patch", "evidence/validation-log.txt"] {
+                    if dir.join(gone).is_file() {
+                        std::fs::remove_file(dir.join(gone))?;
+                    }
+                }
+                if dir.join("tests").is_dir() {
+                    std::fs::remove_dir_all(dir.join("tests"))?;
+                }
+            }
         }
         let flags = ngnomes_repro::portable::flags_for(&rec.reproducer.sanitizer);
         rewrite_reproducers(&dir.join("reproducer"), &rec, &flags)?;
