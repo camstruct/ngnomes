@@ -4,15 +4,29 @@
 # name the ids the provider's aliases answered as on 3 December, and the
 # provider is named here because the binary reads it only from its
 # configuration. Do not change this file while the staged runs are made.
+# As amended the eighth time, before any staged run: the staged runs have no
+# scan cap and hold through a usage limit however long (a repeat a budget or a
+# hold stops is not scored), keep the 60 clusters a run and have no reproduction
+# deadline; the cap per cluster (2.5 M a tier) is the guard. They are written here so that
+# both arms read them whatever the user's configuration says.
 [llm]
 provider = "claude-code"
+usage_limit_max_wait_secs = 0
 
 [llm.tiers]
 cheap = "claude-sonnet-5-5"
 main = "claude-sonnet-5-5"
 strong = "claude-opus-5-5"
 
+[pipeline]
+max_tokens_per_scan = 0
+
+[pipeline.budgets]
+reproduction = 0
+
 [reproduction]
+max_clusters = 60
+max_tokens_per_cluster = 2500000
 
 [reproduction.fuzz]
 enabled = false

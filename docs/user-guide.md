@@ -233,7 +233,7 @@ written to a config file; the config names the environment variable.
 | `llm.provider` | `openrouter` | which model service to use |
 | `llm.tiers.cheap` / `main` / `strong` | per provider | the model for bulk work, for agents, and for planning and verification |
 | `pipeline.max_parallel_agents` | `4` | agents at once within a layer |
-| `pipeline.max_tokens_per_scan` | `20000000` | hard cap on fresh tokens; the scan stops cleanly at it (`0` = no cap) |
+| `pipeline.max_tokens_per_scan` | `20000000` | hard cap on fresh tokens: reproduction and patching stop cleanly at it and record what it stopped; the build, context and discovery layers fail there, and the scan with them (`0` = no cap) |
 | `pipeline.budgets.*` | see below | seconds per layer (`0` = unbounded) |
 | `context.skip_prefixes` | `[]` | paths that are not hunted, such as `["third_party/", "tests/"]` |
 | `discovery.hunts` | `12` | investigations across functions, for the whole scan (a resumed scan runs what is left of them). Two in three start where the per-function passes raised most, the third where the facts' shape suggests. Each costs about what two or three verifications do; scale the number with what is scanned: 24 reached the functions of ten of fourteen known defects in eight files, and a full scan of a large tree can take a hundred |

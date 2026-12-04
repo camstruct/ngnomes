@@ -1349,17 +1349,20 @@ model input and output for its 26 calls took 129 KiB compressed.
 
 ## Pre-registered: the held-out runs of December 2026
 
-This section was committed before any of the runs it describes ran, and
-what they show does not change it. Its commit is the evidence of that.
-It was amended on 3 December: before any run, for the cap and the
-staged runs' models; after krb5's run had started, before any of its
-results or any staged run, to take the staged arms' repeats in turn
-rather than in two blocks; four times while krb5's run went on, before
-any of its scores was read, to lift the limits that cut capstone's runs
-short and to add a secondary analysis of krb5; and once after krb5's
-run had ended, while capstone's base scan ran and before any score of
-either was read, to lift the cap on clusters for the staged runs
-([below](#capstones-limits)).
+This section was first committed at 08:45 on 3 December (`3de5c73`),
+before any of the runs it describes. What the runs measure, the
+readings of each arm registered then and the rule that decides are as
+committed then, but for one narrowing of the readers' input that the
+eighth amendment names. The conditions of the runs that came after
+krb5's, the rules for a run that stops, the readers' procedure, further
+readings and two secondary analyses were set by amendments: two before
+anything of krb5's run was seen, four while watching it, one after
+reading its summary, and one after two independent reviews of the
+section, each before any run's scoreboard was read and before any
+staged run ([the amendments](#the-amendments)). krb5's run was made
+under the conditions registered before it started. Each commit was
+pushed to the public repository as it was made, and GitHub keeps its
+own record of the pushes.
 
 ### The code
 
@@ -1376,17 +1379,16 @@ either was read, to lift the cap on clusters for the staged runs
   run starts through `measured.py gate` without `--unreviewed`.
 - The models and settings are those the configuration names
   (`--print-config`): reproduction by `claude-fable-5-2`, at most 60
-  clusters (none in the staged runs, [below](#capstones-limits)),
-  refused clusters not made again (`retry_refused` off), a cap
-  of 300 M fresh tokens a scan, raised from 150 M before these runs so
-  that none has to change its configuration midway. Each run's manifest
-  records them, and the models its calls named. The user's configuration
-  names the tiers by the provider's aliases (`sonnet`, `opus`), which on
-  3 December answered as `claude-sonnet-5-5` and `claude-opus-5-5`; the
-  staged runs' two configurations name those ids, since an alias can come
-  to stand for another model with nothing in the records to show it, and
-  the provider (`claude-code`), as the configurations `setbench.sh` writes
-  do.
+  clusters a run, refused clusters not made again (`retry_refused` off),
+  a cap of 300 M fresh tokens a scan, raised from 150 M before these
+  runs, except where [the limits](#limits) say otherwise. Each run's
+  manifest records them, and the models its calls named. The user's
+  configuration names the tiers by the provider's aliases (`sonnet`,
+  `opus`), which on 3 December answered as `claude-sonnet-5-5` and
+  `claude-opus-5-5`; the staged runs' two configurations name those
+  ids, since an alias can come to stand for another model with nothing
+  in the records to show it, and the provider (`claude-code`), as the
+  configurations `setbench.sh` writes do.
 
 ### The runs
 
@@ -1407,85 +1409,195 @@ either was read, to lift the cap on clusters for the staged runs
    discovery output with two configurations that differ only in
    `reproduction.fuzz.enabled`, four repeats each, the same pinned
    scanner and check, the default seed (`credited`), the arms' repeats
-   taken in turn (fuzzing off, then on, four times over, each a
+   taken in the order fuzzing off, on, on, off, off, on, on, off, each a
    `stagebench.sh --repeats 1` run labelled `capstone-fuzz-off-N` or
-   `capstone-fuzz-on-N`), as the user guide's protocol takes them, so
-   that what drifts over the days falls on both arms. The arms are
-   compared by `scripts/compare.py --factor
+   `capstone-fuzz-on-N`, so that what drifts over the days falls on both
+   arms alike. The arms are compared by `scripts/compare.py --factor
    config.reproduction.fuzz.enabled`, fuzzing off as arm A and on as
-   arm B.
+   arm B. The driver of the eight repeats, the checks it makes and the
+   configurations of the two arms are in `bench/heldout-2026-12/`.
 
-### Capstone's limits
+All 22 known defects were fixed after 30 June 2026, the cutoff the
+scoreboards are read against (`--cutoff`).
+
+### Limits
 
 krb5's discovery stopped verifying at 15:07 on 3 December, with about
 1,080 verdicts given and some 180 points still waiting. Verification's
 own budget of 150 M tokens (`discovery.verify_token_budget`, cache
 reads counted) stopped it, three minutes before the layer's time would
 have: verification stops at 92% of the layer's six hours (15:10 that
-day), so that the layer can end inside its time. That was read from the
-scan's progress, before any of its scores. libXi's verification ran its whole queue, and
-capstone's set has 375 functions to krb5's 232.
-
-So capstone's discovery runs with neither: `pipeline.budgets.discovery`
-and `discovery.verify_token_budget` are 0, whatever krb5's scores show.
-Under the registered limits capstone would have verified well under half
-its queue. The runs are there to measure what reaches reproduction, and
-what that costs is read from the tokens each run spent, not set by a
-limit that cuts the run short. Discovery still ends by its own rules:
-the queue running out, the yield floor, the ceiling of 5,000 verdicts,
-each agent's steps.
+day), so that the layer can end inside its time. libXi's verification
+ran its whole queue, and capstone's set has 375 functions to krb5's
+232. So capstone's discovery runs with neither limit:
+`pipeline.budgets.discovery` and `discovery.verify_token_budget` are 0.
+Under the registered limits capstone would have verified well under
+half its queue. The runs are there to measure what reaches
+reproduction, and what that costs is read from the tokens each run
+spent, not set by a limit that cuts the run short. Discovery still ends
+by its own rules: the queue running out, the yield floor, the ceiling
+of 5,000 verdicts, each agent's steps.
 
 Reproduction's time limit (24 hours: the layer's deadline is four
 times `pipeline.budgets.reproduction`, which is six hours) is lifted
 too, for capstone's base scan and the staged runs, for the same reason,
 and because a staged repeat that runs out of time before trying every
-cluster is not scored, and the fuzzing arm is the slower. A campaign
-keeps its own limits, per campaign and per cluster, which read the
-layer's time only where it has one; the token cap per cluster stays, in
-both arms.
+cluster it is to try is not scored, and the fuzzing arm is the slower. A
+campaign keeps its own limits, per campaign and per cluster, which read
+the layer's time only where it has one.
 
-krb5's reproduction met another limit, the cap of 60 clusters a run
-(`reproduction.max_clusters`): of the 103 clusters it made of the
-candidates its scoreboard can credit it tried the first 60, in their
-order, and left 43, while its time did not bind (3 h 42 min of 24 h).
-That was read from the scan's summary, before any of its scores.
-Capstone's base scan keeps the cap, as krb5's did, so that no run's
-configuration changes while it runs and the two base scans are made
-alike. The staged runs have none: `reproduction.max_clusters` is 10,000
-for them (0 is read as one cluster), read by both arms. Every repeat
-then tries every cluster it makes, rather than a first 60 that the
-model's grouping draws anew in each repeat, and the four repeats without
-fuzzing are capstone's reproduction without the cap.
+Every registered run keeps the cap of 60 clusters a run
+(`reproduction.max_clusters`) and tries the first 60 clusters it makes,
+in their order, as a run under a budget does. krb5's met it: of the 103
+clusters it made of the candidates its scoreboard can credit, it tried
+60 and left 43, while its time did not bind (3 h 42 min of 24 h). The
+seventh amendment lifted the cap for the staged runs and the eighth put
+it back before any staged run: with every cluster tried, step 2 would
+have taken about three times the tokens and the days, each day one more
+in which a stop can lose a repeat, and it would have measured fuzzing
+over the tail of a queue that a run under the shipped defaults (10
+clusters) never reaches. What the cap leaves is read in the
+[secondary analyses](#secondary-analyses). The two base scans differ in
+the three limits lifted for capstone, discovery's time, verification's
+budget and reproduction's time, and are alike in the rest, the 60
+clusters, the 300 M scan cap and the six-hour hold among them.
 
-The three limits are written into the user's configuration between
-krb5's run and capstone's, and the cap on clusters between capstone's
-base scan, scoring included, and the first staged run, each by code
-that reads the configuration back through the pinned scanner and
-refuses while a run goes on, so that no run's configuration changes
-while it runs; the staged runs read the same file. The cap of 300 M
-fresh tokens a scan stays, as a guard.
+The cap of 300 M fresh tokens a scan stays for the base scans. The
+staged runs have none (`pipeline.max_tokens_per_scan` is 0), and they
+hold through a provider's usage limit however long it lasts
+(`llm.usage_limit_max_wait_secs` is 0; the default gives up after six
+hours). A staged repeat that a budget or a failed hold stops is not
+scored; with one repeat lost, three records against four cannot reach
+the test's level (for values that do not tie, the least p is 2/35),
+and the costlier arm is the one a budget would stop. A repeat's token
+count starts at what the base scan spent through discovery, which now
+has no limit of its own, so a scan cap would bind the repeats by how
+much capstone's discovery spent. The guard that stays is the cap a
+cluster (`reproduction.max_tokens_per_cluster`, 2.5 M fresh tokens a
+tier), which with 60 clusters bounds a repeat. These settings are in
+the two arms' files, which still differ only in
+`reproduction.fuzz.enabled`.
 
-Before this, the amendment raised discovery's two limits only if
-krb5's scoreboard left a known defect at "not verified", then to 16
-hours and 500 M tokens whatever it showed, both before any of krb5's
-scores was read. The condition set a parameter of one held-out run from
-another's known defects, on an event that says little about capstone;
-and a higher limit would still cut short what the runs should only
-count.
+With no time limit and no verification budget, the scan cap is the only
+token limit on capstone's discovery, and discovery does not stop
+cleanly at it: the layer fails, and the scan with it. On what krb5
+spent that is unlikely; [when a run stops](#when-a-run-stops) says what
+follows if it happens.
 
-### krb5 without the limits, a secondary analysis
+Capstone's three limits were written into the user's configuration at
+19:23, after krb5's run and its scoring had ended and before capstone's
+run started, by code that read them back through the pinned scanner: no
+run's configuration changed while it ran.
 
-Once every run above is scored and reported, a copy of krb5's scan is
-carried on under the staged runs' settings, with no limit of time, no
-verification budget and no cap on clusters: its verification finished,
-with the passes the limits kept from running, reproduction of what that
-adds and of the 43 clusters the cap left, then the upstream check and
-the scoreboard, with the same binaries and measurement code. It is
-reported beside krb5's result, as what the limits cost in known defects
-reached and in tokens. krb5's registered result is the one made under
-the limits, and the copy changes none of it.
+Before these, the third amendment raised discovery's two limits only if
+krb5's scoreboard left a known defect at "not verified", and the fourth
+to 16 hours and 500 M tokens whatever it showed. The condition set a
+parameter of one held-out run from another's known defects, on an event
+that says little about capstone; it was withdrawn ten minutes after it
+was made and never applied. A higher limit would still have cut short
+what the runs should only count.
+
+### When a run stops
+
+The base scans:
+
+- The operator stops the scanner (`kill -STOP`) ahead of a known usage
+  limit and resumes it (`kill -CONT`) once the limit has lifted, so that
+  no hold reaches the base runs' six hours, and records each pause with
+  its times.
+- A model that fails a call (an outage, or a hold past six hours) does
+  not stop the scan: the call fails and the layer goes on without it,
+  and code reads it from the summaries ("failed on the model", "MODEL
+  PASSES STOPPED", clusters cut short by the model). A base scan whose
+  discovery a failing model cut short is kept and reported as it ran: a
+  later `--only discovery` would put discovery after reproduction, which
+  the staged runs' plan refuses, and a base scan is not made again. Its
+  copy (below) finishes the discovery. Clusters a failing model cut
+  short in reproduction are made again by `--resume ID --only
+  reproduction` with `setbench.sh`'s configuration, then the upstream
+  check and the scoreboard, by hand.
+- If the scan cap stops capstone's base scan in discovery, the scan
+  fails; it is resumed from where it stopped once its run has ended,
+  with the cap at 600 M, through the steps `setbench.sh` takes, by hand
+  with the same binaries. If the cap stops its reproduction, the clusters
+  it stopped are read as not found, and reported.
+- Steps made by hand write their output to files that are hashed and not
+  opened until every run is scored. Capstone's setbench and step-1b logs,
+  record, check record, run report and scan records are hashed by code
+  when its run ends, and the digests are committed before the first
+  staged run (`bench/heldout-2026-12/capstone-digests.txt`). Step 2
+  starts on its driver's own checks, not on those logs.
+
+The staged repeats:
+
+- A repeat stopped by a provider outage, a failed hold, a Docker or
+  container failure, the death of its process, a stop of the host, or a
+  change of the versions or the configuration while it ran measures
+  nothing. Code classes the stop from its records, by the ways its
+  clusters were left unfinished, never by what reproduced. Such a repeat
+  is made again in its place in the order under a new label
+  (`capstone-fuzz-off-2-again-1`), at most twice a slot, and the failed
+  attempt's scan, record and log are kept and listed beside the
+  comparison. A slot stopped a third time, or by anything else, ends
+  step 2 as incomplete. Nothing else is made again, and no repeat is made
+  again because of what it showed.
+- A repeat that ran to a record that would not be compared (its upstream
+  check or its manifest's observation failed) is completed by hand on its
+  stored scan: the check its manifest names, the record scored again with
+  `--checked` and annotated, its output kept unread. Where that cannot be
+  done, the repeat is made again.
+- After each fuzzing-on repeat, code reads its summary. A repeat in which
+  fuzzing was unavailable stops step 2: one an outage caused is made
+  again; a project that does not build for fuzzing ends step 2 as not
+  made. A repeat whose own clusters offered fuzzing none is a repeat of
+  arm B and is kept. Before the first repeat, `fuzz_offers --points` on
+  the base scan's discovery output decides by code whether fuzzing is
+  offered any point at all; if not, step 2 is not made.
+- The reproduction model is never replaced: step 2 waits for it, and if
+  it is withdrawn step 2 is reported incomplete.
+- The claude CLI's and Docker's versions, the two arms' configurations as
+  the scanner prints them, and the user's configuration file stay those
+  of the first repeat, checked before and after each.
+- No repeat starts once step 2's repeats have spent 1 B fresh tokens or
+  after 31 December 2026; step 2 is then reported incomplete.
+- The driver runs from the committed files in `bench/heldout-2026-12/`,
+  and refuses a repeat while they differ from HEAD or the readers' code
+  is not committed. It writes each repeat's output to a log of its own,
+  read once every repeat is scored, and shows meanwhile only when each
+  repeat starts and ends, its estimate (which carries the base scan's
+  reproduction cost), whether fuzzing was set up, why one was not run,
+  not scored or would not be compared, and how a stopped one stopped.
+
+### Secondary analyses
+
+Once every run above is scored and reported, two copies are carried on,
+each in a data directory of its own, with `setbench.sh`'s configuration
+but its data directory, no scan cap, no time limit, no verification
+budget, an unbounded hold and a cap of 10,000 clusters (0 would be read
+as one cluster), and the same binaries and measurement code:
+
+- **krb5:** `--resume ID --only discovery`, with the set's files given
+  as when it ran, so that verification finishes and the passes its
+  budget kept from running are made; the functions reproduction is
+  limited to read again from that discovery's scoreboard, as
+  `setbench.sh` reads them; `--resume ID --only reproduction` with them,
+  which makes the 43 clusters the cap left and what the new points add;
+  the upstream check and the scoreboard, as `setbench.sh` runs them.
+- **capstone:** `--resume ID --only reproduction` with the base scan's
+  own functions, which makes the clusters its cap left (first, where a
+  failing model cut its discovery short, `--resume ID --only discovery`
+  and the functions read again); the upstream check and the scoreboard.
+
+Each is reported beside its scan's registered result, as what the
+limits cost in known defects reached and in tokens. A difference also
+holds whatever drifted between the runs, the models among it. The
+registered results are the runs above, and the copies change none of
+them.
 
 ### What is read, once, after every run is scored
+
+krb5's and capstone's results are reported apart, each with the limits
+it ran under, and never pooled into one held-out figure.
 
 - **krb5:** per known defect the last stage it reached; recall by
   execution (known defects whose reproducer its upstream fix silences,
@@ -1498,22 +1610,56 @@ the limits, and the copy changes none of it.
   made on libXi, and nothing is compared with it. Its verification
   stopped before its queue was done, and its reproduction tried 60 of
   its 103 clusters: the points it left without a verdict, the clusters
-  it left untried, and the known defects among them, are read too.
-- **capstone:** the base scan read as krb5's is. Per arm of the staged
-  runs the clusters reproduced, the known defects silenced, the fresh
-  tokens and the clusters reproduced per million fresh tokens, each with
-  `compare.py`'s verdict at its level (p at most 0.05, an exact
-  permutation test over four records an arm).
+  it left untried, and the known defects among them, are read too, as
+  not found.
+- **capstone:** the base scan read as krb5's is. It is capstone's
+  registered result, and no figure of the staged runs is set beside it.
+  Per arm of the staged runs the clusters reproduced, the known defects
+  silenced, the fresh tokens and the clusters reproduced per million
+  fresh tokens, each with `compare.py`'s verdict at its level (p at most
+  0.05, an exact permutation test over four records an arm). With them,
+  read but deciding nothing: each repeat's values and the difference of
+  the arms' means with its range; the clusters each repeat made and any
+  fallback of its clustering; each arm's hours less usage-limit holds,
+  its campaigns' own time and its clusters reproduced per hour; and, as a
+  secondary readout, the arms over the clusters fuzzing is offered
+  (`fuzz_offers` on each repeat's scan). The fuzzing setup is paid once,
+  by the first fuzzing repeat that makes it: the deciding ratio uses
+  each record's fresh tokens as recorded, the setup's included where
+  they were paid (a first fuzzing repeat made again after an outage
+  finds the setup made and pays none), and the setup's seconds and fresh
+  tokens are given apart, with the ratio without them beside it.
 - **Readers, blind:** every matched record of the runs, or where there
   are more than twenty for a project and an arm, twenty drawn with seed
   20261124, is shown to readers with the candidate's claim, its
   function's source, the run's report and the reproducer's sources,
-  without the arm, the project's cases or the rule that accepted it. Each
-  is judged the candidate's defect, another defect of the project, no
-  defect of the project (the categories of the placement census in
+  without the arm, the project's cases or the rule that accepted it.
+  Each is judged the candidate's defect, another defect of the project,
+  no defect of the project (the categories of the placement census in
   [the design](design.md#where-a-drivers-report-is-placed)), or cannot
-  tell. The readers are models, named in the record; their verdicts are
-  reported beside the scoreboards and change no score.
+  tell. The readers are `claude-opus-5-5` and `claude-sonnet-5-5`, not
+  the model that wrote the reproducers, each reading each record once
+  through the scan's provider. A record counts as the candidate's defect
+  when both judge it so; a share is those records over the records
+  drawn, and each reader's own share and each group's rate of "cannot
+  tell" are given beside it. That rule falls hardest on the records
+  hardest to judge, which replays of a campaign's input are, so it leans
+  against arm B and keeps the default where it is. The records of each
+  group (krb5; capstone's base scan; each arm, its counted repeats
+  only) are its matched records less those of candidates promoted from
+  an unexpected signal, ordered by run label and record id and, past
+  twenty, drawn by Python's `random.Random(20261124).sample`. A promoted
+  candidate's records are read apart and kept out of the shares, and so
+  out of condition 3: its claim is written from that signal, and
+  campaigns propose no such candidate. A record that replays a
+  campaign's input shows that it does (its sources are code's replay
+  main, the input and the harness), so the readers are not blind to the
+  arm for it: arm B's share is given with such records and without
+  them, and the decision reads it with them. The procedure is code
+  (`bench/heldout-2026-12/readers.py`, its prompt with it), committed
+  before the first staged run, tried on a development scan only, with
+  its SHA-256 recorded beside it. The readers' verdicts are reported
+  beside the scoreboards and change no score.
 
 ### What decides
 
@@ -1524,14 +1670,57 @@ than arm A; and the readers judge at least as large a share of arm B's
 matched records the candidate's defect as of arm A's. Otherwise it stays
 off. Either way the numbers are reported as they came out.
 
+A comparison that shows no difference, and a step 2 reported incomplete
+or not made, are inconclusive: they keep fuzzing off and are no evidence
+that it does not help. With four repeats an arm, the test reaches its
+level only when every repeat of one arm lies above every repeat of the
+other. The decision is taken with reproduction unbounded in time; under
+the shipped defaults (a reproduction deadline of 80 minutes, 10
+clusters, 20 M tokens a scan) a campaign's time competes with clusters,
+which step 2 does not measure, and that is said beside the decision
+with each arm's hours.
+
 ### What is not a result
 
-A provider outage, a Docker failure or a usage-limit hold stops a run
-without measuring anything: the run is resumed, or made again, and the
-stop is reported. No run is made again because of what it showed, and no
-code changes between reading the results and reporting them. Capstone's
-limits were lifted before any of krb5's scores was read, and wait on
-none of them.
+A provider outage, a Docker failure, a usage-limit hold or a stop of
+the host stops a run without measuring anything; it is handled as
+[when a run stops](#when-a-run-stops) says, and the stop is reported. No
+run is made again because of what it showed, and no code changes
+between reading the results and reporting them.
+
+### The amendments
+
+Each amendment, when it was made, and what of the runs had been seen by
+then. No run's per-defect scoreboard had been read at any of them.
+
+| When | Commit | What it changed | Seen by then |
+|---|---|---|---|
+| 3 Dec 08:56 | `a19df9a` | The scan cap raised from 150 M to 300 M; the staged runs name model ids | Nothing: no run had started |
+| 3 Dec 08:59 | `5bf05bc` | The arms' repeats in turn rather than in two blocks | Nothing: krb5's run was two minutes old |
+| 3 Dec 15:22 | `ae1ec30` | Capstone's discovery limits raised if krb5's scoreboard left a known defect at "not verified"; withdrawn at 15:32, never applied | krb5's progress: stage records, progress counts, about 1,080 verdicts (634 confirmed, 255 plausible, 191 rejected), tokens, verification stopped by its budget |
+| 3 Dec 15:32 | `9091983` | The same raise, to 16 h and 500 M, whatever krb5 showed | As above |
+| 3 Dec 15:37 | `339beff` | Capstone's discovery without a time limit or a verification budget | As above |
+| 3 Dec 15:42 | `cbc7366` | No reproduction time limit for capstone's runs; krb5's secondary analysis | As above |
+| 3 Dec 20:00 | `9b95959` | No cap on clusters for the staged runs | Also krb5's reproduction: at 17:00, 15 of its first 24 clusters reproduced; at about 19:45 its summary (509 candidates, 103 clusters, 60 tried: 32 reproduced, 27 not, 1 never reached its file; 43 left by the cap) and its fresh tokens by layer (context 4.5 M, discovery 62 M, reproduction 37 M: 0.61 M and 3.7 minutes a cluster); capstone's progress through its build and the start of its context layer |
+| 4 Dec 14:59 | this commit | After two independent reviews: the staged runs back to 60 clusters, with no scan cap and an unbounded hold; the rules for a run that stops, the base scans' among them, and the pause ahead of a usage limit; the readers' procedure, with promoted candidates' records taken out of condition 3's input; the order off, on, on, off, off, on, on, off; the secondary analyses written as commands, capstone's added; readings added that decide nothing; what the decision does not show | Also krb5's event stream (verification from 11:13 to 15:07); capstone's progress: in discovery at its pause at 21:04 and its resume at 14:13 on 4 December, and its fresh tokens at 14:50 (9 M in context, 49 M in discovery, its hunting at 410 of 487 functions); the two reviews, whose readers opened no record of a run |
+
+Two commits corrected facts and changed no setting: `2260938` (the
+lifted reproduction limit was 24 hours) and `d2e2537` (verification
+stopped at 15:07, by its budget alone). krb5's scoreboard was printed at
+19:22 into the log of a driver stopped earlier in the day. At 20:37 its
+scored record, check record, logs and scan records were hashed
+(`bench/heldout-2026-12/krb5-digests.txt`): since then the digests show
+that none of them has changed; that none was read rests on the
+operator's word throughout. The scripts and configurations that applied
+the amendments are in `bench/heldout-2026-12/`.
+
+Capstone's base scan was paused from 21:04 on 3 December to 14:13 on
+4 December, its scanner stopped (`kill -STOP`) ahead of the provider's
+usage limit. The scan went on where it was: no layer failed, and its
+event stream holds no error, model failure or hold since; a call under
+way when it stopped may have been made again, which the records cannot
+show. It is a stop that measures nothing; its discovery's wall time
+includes it.
 
 ## Not yet measured
 

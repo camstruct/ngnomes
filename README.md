@@ -171,7 +171,7 @@ provider = "claude-code"        # or openrouter | anthropic | openai | google | 
 
 [pipeline]
 max_parallel_agents = 4
-max_tokens_per_scan = 20000000  # hard cap; the scan stops cleanly at the cap
+max_tokens_per_scan = 20000000  # hard cap; reproduction and patching stop cleanly at it, build, context and discovery fail there
 
 [sandbox]
 image = "ubuntu:24.04"          # build containers start here; reproduction runs network-off
