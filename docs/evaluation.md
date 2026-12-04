@@ -1417,13 +1417,13 @@ either was read, to lift the cap on clusters for the staged runs
 
 ### Capstone's limits
 
-krb5's discovery stopped verifying at 15:10 on 3 December, with about
-1,080 verdicts given and some 180 points still waiting. Two limits met
-there: 92% of the layer's six hours, where verification stops so that
-the layer can end inside its time, and verification's own budget of
-150 M tokens (`discovery.verify_token_budget`, cache reads counted),
-which it had spent by then. That was read from the scan's progress,
-before any of its scores. libXi's verification ran its whole queue, and
+krb5's discovery stopped verifying at 15:07 on 3 December, with about
+1,080 verdicts given and some 180 points still waiting. Verification's
+own budget of 150 M tokens (`discovery.verify_token_budget`, cache
+reads counted) stopped it, three minutes before the layer's time would
+have: verification stops at 92% of the layer's six hours (15:10 that
+day), so that the layer can end inside its time. That was read from the
+scan's progress, before any of its scores. libXi's verification ran its whole queue, and
 capstone's set has 375 functions to krb5's 232.
 
 So capstone's discovery runs with neither: `pipeline.budgets.discovery`
